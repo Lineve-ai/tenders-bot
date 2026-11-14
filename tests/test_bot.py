@@ -144,7 +144,8 @@ class Resp:
         self.text = text if text is not None else (content.decode("utf-8", "ignore") if content else "")
         self.content = content if content is not None else (self.text.encode())
         self._js = js; self.status_code = status
-    def raise_for_status(self): pass
+    def raise_for_status(self):
+        if self.status_code >= 400: raise RuntimeError(f"HTTP {self.status_code}")
     def json(self): return self._js
 
 
@@ -152,7 +153,9 @@ class FakeSession:
     def __init__(self): self.headers = {}; self.calls = []
     def get(self, url, params=None, timeout=None):
         self.calls.append(("GET", url, params))
-        if "quickSearchAction" in url: return Resp(QUICK)
+        if url.endswith("/epps/home.do"): self.home = True; return Resp("home")
+        if "quickSearchAction" in url:      # как на настоящем сайте: без захода на главную поиск отвечает ошибкой 500
+            return Resp(QUICK) if getattr(self, "home", False) else Resp("An error has occurred", status=500)
         if "advancedSearchCFT" in url:
             assert params["paging_results_per_page"] == "75" and params["masterKey"].startswith("f1ccca")
             return Resp(LIST75)

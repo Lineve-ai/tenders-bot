@@ -212,6 +212,7 @@ class Armeps:
         self.s = session or requests.Session()
         self.s.headers["User-Agent"] = "Mozilla/5.0 (tenderbot)"
         self._lang_set = False
+        self._session_open = False
 
     def _request(self, fn, url, **kw):
         """Запрос с повторами: сайт закупок иногда отвечает 502/503 или не отвечает вовсе."""
@@ -219,7 +220,7 @@ class Armeps:
         for pause in RETRY_PAUSES + (None,):
             try:
                 r = fn(url, timeout=HTTP_TIMEOUT, **kw)
-                if r.status_code not in (502, 503, 504):
+                if r.status_code not in (500, 502, 503, 504):
                     r.raise_for_status()
                     return r
                 last = RuntimeError(f"сайт ответил {r.status_code}")
@@ -239,11 +240,19 @@ class Armeps:
 
     def set_english(self):
         if not self._lang_set:
+            self.open_session()
             self.get("/epps/changeLanguage.do", params={"language": "en", "url": ""})
             self._lang_set = True
 
+    def open_session(self):
+        """Поиск по объявлениям работает только после захода на главную страницу (нужна сессия)."""
+        if not self._session_open:
+            self.get("/epps/home.do")
+            self._session_open = True
+
     # --- новые объявления
     def latest_cft_ids(self, per_page=75):
+        self.open_session()
         h = self.get("/epps/quickSearchAction.do", params={"searchSelect": "1", "searchInput": ""}).text
         m = re.search(r'masterKey\.value = "([^"]+)"', h)
         if m:
@@ -805,8 +814,12 @@ def cmd_test(api, cfg):
         step("Telegram", lambda: telegram_check(cfg))
     else:
         report.append("❌ Telegram: не найден секрет TELEGRAM_BOT_TOKEN (Settings → Secrets and variables → Actions)")
-    step("armeps.am, раздел «Заявки»",
-         lambda: f"доступен, процедур: {api.post_json('/public/bid-report/count', {'filter': {}})}")
+    def bids_section():
+        empty = {"min": None, "max": None}
+        n = api.post_json("/public/bid-report/count",
+                          {"filter": {"tenderSubmissionDeadline": empty, "publicationDate": empty}})
+        return f"доступен, процедур: {n}" if isinstance(n, int) else "доступен"
+    step("armeps.am, раздел «Заявки»", bids_section)
     ids = []
 
     def get_ids():
