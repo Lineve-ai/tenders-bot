@@ -1,0 +1,24 @@
+name: debug (временно)
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/debug.yml"]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          U="https://armeps.am/epps/cft/downloadContractDocument.do?resourceId=null&documentId="
+          CH="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+          for round in 1 2; do
+            for id in 12582730 12582720 12562854 12562852; do
+              a=$(curl -s -m 60 -o /dev/null -w "%{http_code} %{size_download}" -A "Mozilla/5.0 (tenderbot)" "$U$id")
+              b=$(curl -s -m 60 -o /dev/null -w "%{http_code} %{size_download}" -A "$CH" "$U$id")
+              c=$(curl -s -m 60 -o /dev/null -w "%{http_code} %{size_download}" -A "$CH" -H "Accept-Language: ru,en;q=0.9,hy;q=0.8" "$U$id")
+              d=$(curl -s -m 60 -o /dev/null -w "%{http_code} %{size_download}" -A "python-requests/2.32.3" "$U$id")
+              echo "round=$round doc=$id | bot-UA: $a | chrome-UA: $b | chrome+lang: $c | requests-UA: $d"
+            done
+          done
