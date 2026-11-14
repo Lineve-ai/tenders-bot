@@ -216,6 +216,13 @@ try:
 except RuntimeError as e:
     assert "503" in str(e)
 
+# длинный список объявлений не открылся -> бот берёт 10 самых новых с первой страницы
+class SlowList(FakeSession):
+    def get(self, url, params=None, timeout=None):
+        if "advancedSearchCFT" in url: raise tb.requests.Timeout("Read timed out")
+        return super().get(url, params=params, timeout=timeout)
+assert tb.Armeps(SlowList()).latest_cft_ids() == [999]
+
 assert tb.is_special(cfg, NPP) and tb.is_special(cfg, "", "ՀԱԷԿ-ԳՀԱՊՁԲ-41/26")
 assert not tb.is_special(cfg, "Երևանի քաղաքապետարան", "ԵՔ-ԳՀԱՊՁԲ-26/48")
 assert tb.ptype_from_code("ՀԱԷԿ-ԳՀԾՁԲ-26/26") == "услуги" and tb.ptype_from_code("ՀԱԷԿ-ԳՀԱՇՁԲ-13/26") == "работы"

@@ -36,6 +36,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.environ.get("TENDERS_DB") or os.path.join(ROOT, "data", "tenders.db")
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 HTTP_TIMEOUT = 60
+SEARCH_TIMEOUT = 180         # поиск объявлений на сайте отвечает медленно
 FIRST_RUN_POSTS = 5          # при самом первом запуске опубликовать столько, остальное запомнить
 MAX_POSTS_PER_RUN = 20       # не больше стольких постов за один запуск
 RETRY_PAUSES = (5, 20)       # паузы между повторами запроса, секунды
@@ -219,12 +220,12 @@ class Armeps:
         self._lang_set = False
         self._session_open = False
 
-    def _request(self, fn, url, **kw):
+    def _request(self, fn, url, timeout=HTTP_TIMEOUT, **kw):
         """Запрос с повторами: сайт закупок иногда отвечает 502/503 или не отвечает вовсе."""
         last = None
         for pause in RETRY_PAUSES + (None,):
             try:
-                r = fn(url, timeout=HTTP_TIMEOUT, **kw)
+                r = fn(url, timeout=timeout, **kw)
                 if r.status_code not in (500, 502, 503, 504):
                     r.raise_for_status()
                     return r
@@ -258,7 +259,10 @@ class Armeps:
     # --- новые объявления
     def latest_cft_ids(self, per_page=75):
         self.open_session()
-        h = self.get("/epps/quickSearchAction.do", params={"searchSelect": "1", "searchInput": ""}).text
+        # Поиск на сайте медленный (10–60 секунд и больше), поэтому ждём дольше обычного
+        h = self.get("/epps/quickSearchAction.do", params={"searchSelect": "1", "searchInput": ""},
+                     timeout=SEARCH_TIMEOUT).text
+        first_page = h
         m = re.search(r'masterKey\.value = "([^"]+)"', h)
         if m:
             params = {
@@ -268,8 +272,14 @@ class Armeps:
                 "hiddenPos": "", "paging_results_per_page": str(per_page), "paging_go_to_page": "",
                 "type": "cft", "quickSearch": "true", "searchCriteria": "",
             }
-            h = self.get("/epps/pageIterator/advancedSearchCFT.do", params=params).text
+            try:
+                h = self.get("/epps/pageIterator/advancedSearchCFT.do", params=params, timeout=SEARCH_TIMEOUT).text
+            except Exception as e:      # длинный список не открылся — берём 10 самых новых с первой страницы
+                log("  список из 75 объявлений не открылся, беру первые 10:", repr(e)[:150])
+                h = first_page
         ids = [int(x) for x in re.findall(r"prepareViewCfTWS\.do\?resourceId=(\d+)", h)]
+        if not ids:
+            ids = [int(x) for x in re.findall(r"prepareViewCfTWS\.do\?resourceId=(\d+)", first_page)]
         return list(dict.fromkeys(ids))
 
     def cft_details(self, rid):
