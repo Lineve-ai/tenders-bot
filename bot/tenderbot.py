@@ -1,0 +1,891 @@
+#!/usr/bin/env python3
+"""
+Telegram-бот: закупки товаров на armeps.am с маленькой конкуренцией
+плюс все закупки атомной станции (ААЭК).
+Запускается через GitHub Actions (.github/workflows/bot.yml).
+
+Команды:
+  python bot/tenderbot.py test   - тестовый запуск: проверить все источники, в канал ничего не отправлять
+  python bot/tenderbot.py run    - обычный запуск (первый раз сам загружает историю за 90 дней)
+
+Настройки (GitHub → Settings → Secrets and variables → Actions):
+  TELEGRAM_BOT_TOKEN (secret)  - токен от @BotFather
+  TELEGRAM_CHANNEL  (variable, необязательно) - канал; по умолчанию вписан в bot.yml
+  MAX_LOT_PRICE     (variable, необязательно) - лимит цены лота в драмах, по умолчанию 6000000
+  ALWAYS_SHOW       (variable, необязательно) - заказчики, чьи закупки показывать все подряд
+"""
+import datetime as dt
+import html
+import io
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+
+import requests
+
+BASE = "https://armeps.am"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DB_PATH = os.environ.get("TENDERS_DB") or os.path.join(ROOT, "data", "tenders.db")
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+HTTP_TIMEOUT = 60
+FIRST_RUN_POSTS = 5          # при самом первом запуске опубликовать столько, остальное запомнить
+MAX_POSTS_PER_RUN = 20       # не больше стольких постов за один запуск
+RETRY_PAUSES = (5, 20)       # паузы между повторами запроса, секунды
+# Заказчики, чьи закупки показываются все (товары, услуги, работы, любая цена).
+# Сравнивается с названием заказчика и кодом закупки. По умолчанию — атомная станция.
+DEFAULT_ALWAYS_SHOW = "ատոմային էլեկտրակայան|ՀԱԷԿ"
+
+
+# ---------------------------------------------------------------- settings
+
+def load_settings(env=None):
+    env = os.environ if env is None else env
+
+    def get(name, default):
+        v = (env.get(name) or "").strip()
+        return v if v else default
+
+    cfg = {
+        "TELEGRAM_TOKEN": get("TELEGRAM_BOT_TOKEN", ""),
+        "CHAT_ID": get("TELEGRAM_CHANNEL", ""),
+        "MAX_LOT_PRICE": get("MAX_LOT_PRICE", "6000000"),
+        "EXCLUDE_CPV": get("EXCLUDE_CPV", "09,15,33"),        # 09 топливо, 15 продукты, 33 медицина
+        "POST_IF_NO_PRICE": get("POST_IF_NO_PRICE", "yes"),   # публиковать, если смету не удалось прочитать
+        "HISTORY_DAYS": get("HISTORY_DAYS", "90"),
+        "ALWAYS_SHOW": get("ALWAYS_SHOW", DEFAULT_ALWAYS_SHOW),
+    }
+    if cfg["CHAT_ID"] and not cfg["CHAT_ID"].startswith(("@", "-")) and not cfg["CHAT_ID"].isdigit():
+        cfg["CHAT_ID"] = "@" + cfg["CHAT_ID"].replace("https://t.me/", "").replace("t.me/", "")
+    cfg["MAX_LOT_PRICE"] = int(re.sub(r"\D", "", cfg["MAX_LOT_PRICE"]) or 6000000)
+    cfg["EXCLUDE_CPV"] = [c.strip() for c in cfg["EXCLUDE_CPV"].split(",") if c.strip()]
+    cfg["POST_IF_NO_PRICE"] = cfg["POST_IF_NO_PRICE"].lower() in ("yes", "да", "1", "true")
+    cfg["HISTORY_DAYS"] = int(cfg["HISTORY_DAYS"])
+    try:
+        cfg["ALWAYS_SHOW"] = re.compile(cfg["ALWAYS_SHOW"], re.I) if cfg["ALWAYS_SHOW"] not in ("-", "no", "нет") else None
+    except re.error:
+        cfg["ALWAYS_SHOW"] = re.compile(DEFAULT_ALWAYS_SHOW, re.I)
+    return cfg
+
+
+def is_special(cfg, authority, code=""):
+    """Заказчик из списка «показывать всё» (атомная станция)."""
+    rx = cfg.get("ALWAYS_SHOW")
+    return bool(rx and rx.search(f"{authority or ''} {code or ''}"))
+
+
+def log(*a):
+    print(dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+# ---------------------------------------------------------------- database
+
+def db_connect(path=DB_PATH):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript("""
+    CREATE TABLE IF NOT EXISTS cft(
+        rid INTEGER PRIMARY KEY, code TEXT, authority TEXT, title_hy TEXT, title_ru TEXT,
+        ptype TEXT, procedure TEXT, cpv TEXT, deadline TEXT, published TEXT, norm TEXT,
+        min_lot_price INTEGER, posted INTEGER DEFAULT 0, seen_at TEXT);
+    CREATE TABLE IF NOT EXISTS results(
+        rid INTEGER PRIMARY KEY, code TEXT, authority TEXT, title TEXT, norm TEXT,
+        goods INTEGER, single_source INTEGER, state TEXT, deadline TEXT,
+        n_bidders INTEGER, bidders TEXT, reported INTEGER DEFAULT 0);
+    """)
+    return con
+
+
+# ---------------------------------------------------------------- helpers
+
+def norm_text(s):
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+def norm_authority(s):
+    return norm_text(s).replace("«", "").replace("»", "").replace('"', "").upper()
+
+
+def norm_title(s):
+    """Название без кодов, цифр и знаков: чтобы узнавать повторные объявления."""
+    s = (s or "").lower()
+    s = re.sub(r"\S*\d\S*", " ", s)          # всё, где есть цифры (коды, даты)
+    s = re.sub(r"[^\w\s]", " ", s)
+    return norm_text(s)
+
+
+def strip_tags(s):
+    return norm_text(html.unescape(re.sub(r"<[^>]+>", " ", s or "")))
+
+
+def has_cyrillic(s):
+    return bool(re.search(r"[А-Яа-яЁё]", s or ""))
+
+
+GENERIC = re.compile(
+    r"^\s*ОБЪЯВЛЕНИЕ\.?\s*$|ОБЪЯВЛЕНИЕ\s+О[БС]?\s+(ЗАПРОСЕ|ОТКРЫТОМ)|Объявление о процедуре|Шифр (запроса|процедуры)"
+    r"|^\s*hraver\s*$|^\s*Продукт\b|^\s*Приглашение\s*$|^\s*ANNOUNCEMENT\s*$|ANNOUNCEMENT ABOUT|Announcement about the procedure")
+
+
+def pick_ru_title(t_ru, t_en, t_hy):
+    for t in (t_ru, t_en):              # на сайте RU и EN иногда перепутаны местами
+        if t and has_cyrillic(t) and not GENERIC.search(t):
+            return t
+    return t_hy or t_ru or t_en or ""
+
+
+def parse_amount(s):
+    s = (s or "").replace("\xa0", " ").strip()
+    if not re.fullmatch(r"[\d\s.,]+", s) or not re.search(r"\d", s):
+        return None
+    s = s.replace(" ", "")
+    if re.search(r"[.,]\d{2}$", s):        # копейки в конце: 1,250,000.00
+        s = s[:-3]
+    s = s.replace(",", "").replace(".", "")
+    return int(s) if s else None
+
+
+def money(n):
+    return f"{n:,}".replace(",", " ") + " драм"
+
+
+def fmt_date(iso):
+    try:
+        return dt.datetime.fromisoformat(iso).strftime("%d.%m.%Y %H:%M")
+    except Exception:
+        return iso or "—"
+
+
+def cft_link(rid):
+    return f"{BASE}/epps/cft/prepareViewCfTWS.do?resourceId={rid}"
+
+
+PROCEDURE_RU = {
+    "request for quotations": "запрос котировок",
+    "open": "открытый конкурс",
+    "open procedure": "открытый конкурс",
+    "electronic auction": "электронный аукцион",
+}
+
+
+def procedure_ru(p):
+    return PROCEDURE_RU.get((p or "").strip().lower(), p or "")
+
+
+def ptype_ru(p):
+    p = (p or "").strip().lower()
+    if p.startswith("suppl"):
+        return "товары"
+    if p.startswith("serv"):
+        return "услуги"
+    if p.startswith("work"):
+        return "работы"
+    return p
+
+
+def ptype_from_code(code):
+    """Вид закупки по коду процедуры: …ԱՊՁԲ — товары, …ԾՁԲ — услуги, …ԱՇՁԲ — работы."""
+    code = code or ""
+    if "ԱՊՁԲ" in code:
+        return "товары"
+    if "ԱՇՁԲ" in code:
+        return "работы"
+    if "ԾՁԲ" in code:
+        return "услуги"
+    return ""
+
+
+FOOD_FUEL_MED = re.compile(r"վառելիք|դիզել|բենզին|սնունդ|սննդ|դեղ|բժշկական|топлив|бензин|дизел|продукт|лекарств|медицин", re.I)
+
+
+# ---------------------------------------------------------------- HTTP
+
+class Armeps:
+    def __init__(self, session=None):
+        self.s = session or requests.Session()
+        self.s.headers["User-Agent"] = "Mozilla/5.0 (tenderbot)"
+        self._lang_set = False
+
+    def _request(self, fn, url, **kw):
+        """Запрос с повторами: сайт закупок иногда отвечает 502/503 или не отвечает вовсе."""
+        last = None
+        for pause in RETRY_PAUSES + (None,):
+            try:
+                r = fn(url, timeout=HTTP_TIMEOUT, **kw)
+                if r.status_code not in (502, 503, 504):
+                    r.raise_for_status()
+                    return r
+                last = RuntimeError(f"сайт ответил {r.status_code}")
+            except (requests.ConnectionError, requests.Timeout) as e:
+                last = e
+            if pause is None:
+                break
+            time.sleep(pause)
+        raise last
+
+    def get(self, path, **kw):
+        return self._request(self.s.get, BASE + path, **kw)
+
+    def post_json(self, path, body):
+        data = self._request(self.s.post, BASE + "/ppcm" + path, json=body).json()
+        return data.get("data", data) if isinstance(data, dict) else data
+
+    def set_english(self):
+        if not self._lang_set:
+            self.get("/epps/changeLanguage.do", params={"language": "en", "url": ""})
+            self._lang_set = True
+
+    # --- новые объявления
+    def latest_cft_ids(self, per_page=75):
+        h = self.get("/epps/quickSearchAction.do", params={"searchSelect": "1", "searchInput": ""}).text
+        m = re.search(r'masterKey\.value = "([^"]+)"', h)
+        if m:
+            params = {
+                "subKey": "results['entriesCollection']", "masterKey": m.group(1),
+                "paths": "results['entriesCollection']", "currentPath": "results[entriesCollection]",
+                "actionKind": "paging_results_per_page", "sortByField": "", "selectedPos": "",
+                "hiddenPos": "", "paging_results_per_page": str(per_page), "paging_go_to_page": "",
+                "type": "cft", "quickSearch": "true", "searchCriteria": "",
+            }
+            h = self.get("/epps/pageIterator/advancedSearchCFT.do", params=params).text
+        ids = [int(x) for x in re.findall(r"prepareViewCfTWS\.do\?resourceId=(\d+)", h)]
+        return list(dict.fromkeys(ids))
+
+    def cft_details(self, rid):
+        self.set_english()
+        h = self.get("/epps/cft/prepareViewCfTWS.do", params={"resourceId": rid}).text
+        return parse_cft_page(h)
+
+    def cft_documents(self, rid):
+        h = self.get("/epps/cft/listContractDocuments.do", params={"resourceId": rid}).text
+        return parse_doc_list(h)
+
+    def download(self, doc_id):
+        return self.get("/epps/cft/downloadContractDocument.do",
+                        params={"documentId": doc_id, "resourceId": "null"}).content
+
+    # --- итоги приёма заявок
+    def bid_report(self, d_from, d_to):
+        f = {"tenderSubmissionDeadline": {"min": int(d_from.timestamp() * 1000),
+                                          "max": int(d_to.timestamp() * 1000)},
+             "publicationDate": {"min": None, "max": None}}
+        out, page = [], 0
+        while True:
+            data = self.post_json("/public/bid-report/list-tender",
+                                  {"filter": f, "order": {"field": "tender_submission_deadline", "ascending": False},
+                                   "page": {"index": page, "size": 200}})
+            out += data
+            if len(data) < 200 or page > 50:
+                return out
+            page += 1
+
+    def suppliers(self, tender_id):
+        return self.post_json("/public/bid-report/retrieve-suppliers", {"tenderId": tender_id})
+
+
+# ---------------------------------------------------------------- parsing
+
+def parse_cft_page(h):
+    fields = {}
+    for k, v in re.findall(r"<dt>(.*?)</dt>\s*<dd>(.*?)</dd>", h, re.S):
+        key = strip_tags(k).rstrip(":").strip()
+        val = v.replace("<br/>", "\n").replace("<br>", "\n")
+        fields[key] = "\n".join(strip_tags(x) for x in val.split("\n") if strip_tags(x))
+
+    def date_iso(s):
+        try:
+            return dt.datetime.strptime(s.strip(), "%d/%m/%Y %H:%M").isoformat()
+        except Exception:
+            return None
+
+    cpv = [line.split("-")[0].strip() for line in fields.get("CPV Codes", "").split("\n") if line.strip()]
+    return {
+        "authority": fields.get("Name of Contracting Authority", ""),
+        "title_hy": fields.get("Title", ""),
+        "title_en": fields.get("Title (EN)", ""),
+        "title_ru": fields.get("Title (RU)", ""),
+        "code": fields.get("CfT Id", ""),
+        "ptype": fields.get("Procurement Type", ""),
+        "procedure": fields.get("Procedure", ""),
+        "cpv": cpv,
+        "cpv_text": fields.get("CPV Codes", ""),
+        "deadline": date_iso(fields.get("Time-limit for receipt of tenders or requests to participate", "")),
+        "published": date_iso(fields.get("Date of Publication/Invitation", "")),
+    }
+
+
+def parse_doc_list(h):
+    return [{"id": int(i), "name": strip_tags(n)}
+            for i, n in re.findall(r"downloadDocForAnonymous\((\d+)\)[^>]*>(.*?)</a>", h, re.S)]
+
+
+def choose_invitations(docs):
+    """Документы-приглашения по порядку предпочтения: русский, армянский, остальные."""
+    skip = re.compile(r"angl|eng|notice|արձանագր|протокол|c4t_", re.I)
+    cands = [d for d in docs if re.search(r"\.docx?$", d["name"], re.I) and not skip.search(d["name"])]
+
+    invitation = re.compile(r"приглашени|объявлени|հրավեր|հայտարարութ|hraver|invitation|announcement", re.I)
+
+    def rank(d):
+        n = d["name"].lower()
+        if has_cyrillic(n) or re.search(r"rus|ru\b", n):
+            lang = 0
+        elif re.search(r"[\u0530-\u058F]", n) or "hraver" in n or "apranq" in n:
+            lang = 1
+        else:
+            lang = 2
+        # сначала файлы, похожие на приглашение; прочие приложения (акты, техзадания) — в конце
+        return (0 if invitation.search(n) else 1, lang)
+    return sorted(cands, key=rank)
+
+
+def docx_tables_and_text(data):
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        root = ET.fromstring(z.read("word/document.xml"))
+    tables = []
+    for tbl in root.iter(W + "tbl"):
+        rows = []
+        for tr in tbl.findall(W + "tr"):
+            cells = [norm_text("".join(t.text or "" for t in tc.iter(W + "t"))) for tc in tr.findall(W + "tc")]
+            rows.append(cells)
+        tables.append(rows)
+    text = "\n".join(norm_text("".join(t.text or "" for t in p.iter(W + "t"))) for p in root.iter(W + "p"))
+    return tables, text
+
+
+def ensure_libreoffice():
+    """LibreOffice нужен только для старых файлов .doc. На GitHub ставим его при первой необходимости."""
+    if shutil.which("soffice"):
+        return
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        log("  ставлю LibreOffice для файлов .doc (1–2 минуты)…")
+        subprocess.run("sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends "
+                       "libreoffice-writer", shell=True, check=True, timeout=900, capture_output=True)
+    if not shutil.which("soffice"):
+        raise RuntimeError("LibreOffice не установлен")
+
+
+def doc_to_docx(data):
+    """Старый формат .doc -> .docx через LibreOffice."""
+    ensure_libreoffice()
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "in.doc")
+        with open(src, "wb") as f:
+            f.write(data)
+        subprocess.run(["soffice", "--headless", "--convert-to", "docx", "--outdir", tmp, src],
+                       check=True, timeout=180, capture_output=True)
+        with open(os.path.join(tmp, "in.docx"), "rb") as f:
+            return f.read()
+
+
+PRICE_HEADER = re.compile(r"цена закупки|գնման\s*գին|procurement price|purchase price", re.I)
+SPEC_HEADER = re.compile(r"единица измерения|չափման միավոր|unit of measure", re.I)
+TERM_CELL = re.compile(r"\d.*(календарн|рабоч|дн[яей]|օր)", re.I)
+
+
+def parse_invitation(tables, text):
+    lots, term = [], None
+    for rows in tables:
+        head = " ".join(" ".join(r) for r in rows[:3])
+        if PRICE_HEADER.search(head) and not lots:
+            for r in rows:
+                cells = [c for c in r if c]
+                if not cells or not re.fullmatch(r"\d{1,3}", cells[0]):
+                    continue
+                num = int(cells[0])
+                prices = [parse_amount(c) for c in cells[1:]]
+                prices = [p for p in prices if p and p >= 1000]
+                names = [c for c in cells[1:] if re.search(r"[^\W\d_]", c) and parse_amount(c) is None]
+                if prices:
+                    lots.append({"n": num, "price": prices[0],
+                                 "name": max(names, key=len) if names else f"Лот {num}"})
+        if SPEC_HEADER.search(head) and not term:
+            for r in rows[1:]:
+                for c in r:
+                    if TERM_CELL.search(c) and len(c) < 200:
+                        term = c
+                        break
+                if term:
+                    break
+    g = (re.search(r"обеспечени[а-я]*\s+договора[^.]{0,80}?(\d{1,2})\s*процент", text, re.I)
+         or re.search(r"պայմանագրի\s+ապահով[^.]{0,150}?(\d{1,2})\s*տոկոս", text, re.I))
+    return {"lots": lots, "term": term, "contract_guarantee": int(g.group(1)) if g else None}
+
+
+DOC_NAMES = [
+    (r"դիմում|հայտարարագ", "Заявление-декларация об участии"),
+    (r"նկարագ", "Описание предлагаемого товара"),
+    (r"գնային առաջարկ", "Ценовое предложение"),
+    (r"լիազոր", "Доверенность"),
+    (r"երաշխիք", "Гарантия"),
+    (r"հավաստագ|սերտիֆիկ", "Сертификат"),
+    (r"փորձ", "Подтверждение опыта"),
+    (r"ֆինանսական", "Финансовые документы"),
+]
+
+
+def parse_c4t(xml_bytes):
+    root = ET.fromstring(xml_bytes)
+    out = []
+    for crit in root.iter("criterion"):
+        label = norm_text(crit.findtext("label") or "")
+        label = re.sub(r"^\d+\s*", "", label).strip(" `'.:;")
+        if not label:
+            continue
+        ru = next((r for pat, r in DOC_NAMES if re.search(pat, label, re.I)), None)
+        item = ru or (label[:90] + ("…" if len(label) > 90 else ""))
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def analyse_documents(api, rid):
+    """Смета по лотам, срок поставки, обеспечение и список документов из файлов объявления."""
+    info = {"lots": [], "term": None, "contract_guarantee": None, "docs_needed": []}
+    docs = api.cft_documents(rid)
+    for d in docs:
+        if d["name"].lower().startswith("c4t_"):
+            try:
+                info["docs_needed"] = parse_c4t(api.download(d["id"]))
+            except Exception as e:
+                log("  c4t не прочитан:", rid, e)
+            break
+    for d in choose_invitations(docs):
+        try:
+            data = api.download(d["id"])
+            if d["name"].lower().endswith(".doc"):
+                data = doc_to_docx(data)
+            tables, text = docx_tables_and_text(data)
+            parsed = parse_invitation(tables, text)
+        except Exception as e:
+            log("  приглашение не прочитано:", rid, d["name"], e)
+            continue
+        if parsed["lots"]:
+            info.update(parsed)
+            break
+    return info
+
+
+# ---------------------------------------------------------------- history
+
+def authority_stats(con, authority, exclude_rid=0, goods_only=True):
+    q = "SELECT n_bidders FROM results WHERE single_source=0 AND authority=? AND rid<>?"
+    if goods_only:
+        q += " AND goods=1"
+    rows = con.execute(q, (norm_authority(authority), exclude_rid)).fetchall()
+    if not rows:
+        return None
+    n = [r[0] for r in rows]
+    return {"count": len(n), "low": sum(1 for x in n if x <= 1), "avg": sum(n) / len(n),
+            "what": "закупок товаров" if goods_only else "закупок"}
+
+
+def previous_attempts(con, authority, title_hy, rid):
+    return con.execute(
+        "SELECT deadline, n_bidders, state FROM results WHERE authority=? AND norm=? AND rid<>? ORDER BY deadline",
+        (norm_authority(authority), norm_title(title_hy), rid)).fetchall()
+
+
+STATE_RU = {"COMPLETED": "договор заключён", "CANCELLED": "отменена", "EVALUATION": "идёт оценка"}
+
+
+# ---------------------------------------------------------------- messages
+
+def esc(s):
+    return html.escape(s or "", quote=False)
+
+
+def history_lines(stats, prev):
+    out = []
+    if stats:
+        out.append(f"История заказчика: {stats.get('what', 'закупок товаров')} — {stats['count']}, в среднем "
+                   f"{stats['avg']:.1f} участника, с 0–1 заявкой — {stats['low']}")
+    if prev:
+        out.append("Прошлые попытки этой закупки:")
+        for d, n, st in prev[-4:]:
+            out.append(f"• {fmt_date(d)[:10]} — заявок: {n}, {STATE_RU.get(st, st.lower())}")
+    return out
+
+
+def format_new_post(c, info, cfg, stats, prev, special=False):
+    limit = cfg["MAX_LOT_PRICE"]
+    cheap = [l for l in info["lots"] if l["price"] <= limit]
+    if special:
+        kind = ptype_ru(c.get("ptype")) or "закупка"
+        head = f"⚛️ <b>АТОМНАЯ СТАНЦИЯ — {kind.upper()}</b>" + (" · повторное объявление" if prev else "")
+    else:
+        head = "🔁 <b>ПОВТОРНОЕ ОБЪЯВЛЕНИЕ</b>" if prev else "🆕 <b>НОВАЯ ЗАКУПКА ТОВАРОВ</b>"
+    lines = [head, "", f"<b>{esc(c['authority'])}</b>", esc(c["title_ru"]),
+             f"Код: {esc(c['code'])} · {esc(procedure_ru(c['procedure']))}",
+             f"Приём заявок до: <b>{fmt_date(c['deadline'])}</b>", ""]
+    if info["lots"] and special:
+        shown = sorted(info["lots"], key=lambda l: l["n"])
+        lines.append(f"Лотов: {len(shown)}, из них до {money(limit)} — {len(cheap)}:")
+        for l in shown[:15]:
+            lines.append(f"• {l['n']}. {esc(l['name'][:80])} — {money(l['price'])}")
+        if len(shown) > 15:
+            lines.append(f"…и ещё {len(shown) - 15}")
+    elif info["lots"]:
+        lines.append(f"Лоты до {money(limit)} ({len(cheap)} из {len(info['lots'])}):")
+        for l in cheap[:15]:
+            lines.append(f"• {l['n']}. {esc(l['name'][:80])} — {money(l['price'])}")
+        if len(cheap) > 15:
+            lines.append(f"…и ещё {len(cheap) - 15}")
+        if len(cheap) < len(info["lots"]):
+            lines.append(f"Дороже лимита: {len(info['lots']) - len(cheap)} лот(ов)")
+    else:
+        lines.append("Смету не удалось прочитать автоматически — смотрите документы объявления.")
+    if info["term"]:
+        lines.append(f"Срок поставки: {esc(info['term'][:150])}")
+    if info["contract_guarantee"]:
+        lines.append(f"Обеспечение договора: {info['contract_guarantee']}%")
+    if info["docs_needed"]:
+        lines += ["", "Документы для заявки:"] + [f"• {esc(d)}" for d in info["docs_needed"][:8]]
+    hist = history_lines(stats, prev)
+    if hist:
+        lines += [""] + [esc(x) for x in hist]
+    lines += ["", f'🔗 <a href="{cft_link(c["rid"])}">Объявление на armeps.am</a>']
+    return "\n".join(lines)
+
+
+def format_result_post(r, title, stats, prev, cheapest, special=False):
+    if r["n_bidders"] == 0:
+        head = "📭 <b>ЗАЯВОК НЕТ</b> — скорее всего, объявят повторно"
+    else:
+        head = "1️⃣ <b>ОДНА ЗАЯВКА</b>"
+    if special:
+        kind = ptype_from_code(r["code"])
+        head = "⚛️ Атомная станция" + (f", {kind}" if kind else "") + "\n" + head
+    lines = [head, "", f"<b>{esc(r['authority_raw'])}</b>", esc(title),
+             f"Код: {esc(r['code'])}", f"Приём заявок закрыт: {fmt_date(r['deadline'])}"]
+    if r["n_bidders"] == 1:
+        lines.append(f"Единственный участник: {esc(r['bidders'])}")
+    if cheapest:
+        lines.append(f"Самый дешёвый лот: {money(cheapest)}")
+    hist = history_lines(stats, prev)
+    if hist:
+        lines += [""] + [esc(x) for x in hist]
+    lines += ["", f'🔗 <a href="{cft_link(r["rid"])}">Объявление на armeps.am</a>']
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- Telegram
+
+def send_telegram(cfg, text, session=None):
+    s = session or requests
+    r = s.post(f"https://api.telegram.org/bot{cfg['TELEGRAM_TOKEN']}/sendMessage",
+               data={"chat_id": cfg["CHAT_ID"], "text": text[:4000], "parse_mode": "HTML",
+                     "disable_web_page_preview": "true"}, timeout=30)
+    if r.status_code != 200:
+        raise RuntimeError(f"Telegram ответил {r.status_code}: {r.text[:300]}")
+    time.sleep(1.5)
+
+
+# ---------------------------------------------------------------- jobs
+
+def is_goods_code(code):
+    return "ԱՊՁԲ" in (code or "")
+
+
+def store_results(con, api, tenders, report=False):
+    """Сохраняет число заявок по процедурам, у которых закончился приём. Возвращает новые для отчёта."""
+    fresh = []
+    for t in tenders:
+        rid = t.get("armepsId")
+        if not rid or t.get("state") not in ("EVALUATION", "COMPLETED", "CANCELLED"):
+            continue
+        known = con.execute("SELECT 1 FROM results WHERE rid=?", (rid,)).fetchone()
+        if known:
+            con.execute("UPDATE results SET state=? WHERE rid=?", (t["state"], rid))
+            continue
+        fresh.append(t)
+
+    def fetch(t):
+        try:
+            return t, api.suppliers(t["id"]), None
+        except Exception as e:
+            return t, None, e
+
+    if len(fresh) > 8:                   # история: много запросов, идём в 4 потока
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            fetched = list(pool.map(fetch, fresh))
+    else:
+        fetched = [fetch(t) for t in fresh]
+
+    new = []
+    for t, sup, err in fetched:
+        rid = t["armepsId"]
+        if err is not None:
+            log("  участники не получены:", rid, err)
+            continue
+        deadline = dt.datetime.fromtimestamp(t["tenderSubmissionDeadline"] / 1000).isoformat() \
+            if t.get("tenderSubmissionDeadline") else None
+        row = {"rid": rid, "code": norm_text(t.get("code")), "authority": norm_authority(t.get("authorityName")),
+               "authority_raw": norm_text(t.get("authorityName")), "title": norm_text(t.get("title")),
+               "norm": norm_title(t.get("title")), "goods": int(is_goods_code(t.get("code"))),
+               "single_source": int("single.source" in (t.get("procedureType") or "")),
+               "state": t["state"], "deadline": deadline, "n_bidders": len(sup),
+               "bidders": " | ".join(norm_text(s.get("supplierName")) for s in sup),
+               "title_ru": t.get("titleRu"), "title_en": t.get("titleEn")}
+        con.execute("INSERT OR IGNORE INTO results(rid,code,authority,title,norm,goods,single_source,state,deadline,"
+                    "n_bidders,bidders,reported) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (rid, row["code"], row["authority"], row["title"], row["norm"], row["goods"],
+                     row["single_source"], row["state"], row["deadline"], row["n_bidders"], row["bidders"],
+                     0 if report else 1))
+        new.append(row)
+    con.commit()
+    return new
+
+
+def job_results(con, api, cfg):
+    now = dt.datetime.now()
+    tenders = api.bid_report(now - dt.timedelta(days=3), now + dt.timedelta(days=1))
+    sent = 0
+    for r in store_results(con, api, tenders, report=True):
+        special = is_special(cfg, r["authority_raw"], r["code"])
+        if not ((r["goods"] or special) and not r["single_source"] and r["n_bidders"] <= 1):
+            con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
+            continue
+        c = con.execute("SELECT title_ru, cpv, min_lot_price FROM cft WHERE rid=?", (r["rid"],)).fetchone()
+        title = c[0] if c and c[0] else pick_ru_title(r["title_ru"], r["title_en"], r["title"])
+        cpv = (c[1] or "") if c else ""
+        cheapest = c[2] if c else None
+        if not special:
+            if any(cpv.startswith(x) for x in cfg["EXCLUDE_CPV"]) or \
+                    (not cpv and FOOD_FUEL_MED.search(r["title"] + " " + title)):
+                con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
+                continue
+            if cheapest and cheapest > cfg["MAX_LOT_PRICE"]:
+                con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
+                continue
+        stats = authority_stats(con, r["authority_raw"], r["rid"], goods_only=not special)
+        prev = previous_attempts(con, r["authority_raw"], r["title"], r["rid"])
+        send_telegram(cfg, format_result_post(r, title, stats, prev, cheapest, special))
+        con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
+        con.commit()
+        sent += 1
+    con.commit()
+    log(f"Итоги приёма заявок: проверено {len(tenders)}, отправлено {sent}")
+
+
+def remember_cft(con, rid, c=None, min_price=None, posted=0):
+    c = c or {}
+    con.execute("INSERT OR IGNORE INTO cft(rid,code,authority,title_hy,title_ru,ptype,procedure,cpv,deadline,"
+                "published,norm,min_lot_price,posted,seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, c.get("code"), c.get("authority"), c.get("title_hy"), c.get("title_ru"), c.get("ptype"),
+                 c.get("procedure"), ",".join(c.get("cpv", [])), c.get("deadline"), c.get("published"),
+                 norm_title(c.get("title_hy")), min_price, posted, dt.datetime.now().isoformat()))
+    con.commit()
+
+
+def check_cft(api, cfg, rid):
+    """Читает объявление и документы. Возвращает (данные, разбор документов, минимальная цена, подходит ли)."""
+    c = api.cft_details(rid)
+    c["rid"] = rid
+    c["title_ru"] = pick_ru_title(c["title_ru"], c["title_en"], c["title_hy"])
+    c["special"] = is_special(cfg, c["authority"], c["code"])
+    is_open = (c["deadline"] and dt.datetime.fromisoformat(c["deadline"]) > dt.datetime.now()
+               and "negotiat" not in c["procedure"].lower())
+    if c["special"]:
+        suitable = bool(is_open)        # атомная станция: товары, услуги и работы, любая цена
+    else:
+        suitable = bool(is_open and c["ptype"].lower().startswith("suppl")
+                        and not any(code.startswith(x) for code in c["cpv"] for x in cfg["EXCLUDE_CPV"]))
+    if not suitable:
+        return c, None, None, False
+    info = analyse_documents(api, rid)
+    prices = [l["price"] for l in info["lots"]]
+    min_price = min(prices) if prices else None
+    ok = c["special"] or (min_price is not None and min_price <= cfg["MAX_LOT_PRICE"]) or \
+        (min_price is None and cfg["POST_IF_NO_PRICE"])
+    return c, info, min_price, bool(ok)
+
+
+def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
+    ids = api.latest_cft_ids()          # самые новые первыми
+    sent = 0
+    for rid in ids:
+        if con.execute("SELECT 1 FROM cft WHERE rid=?", (rid,)).fetchone():
+            continue
+        if sent >= limit:
+            if first_run:
+                remember_cft(con, rid)  # первый запуск: остальное просто запоминаем
+                continue
+            break                       # обычный запуск: остальное — в следующий раз
+        try:
+            c, info, min_price, ok = check_cft(api, cfg, rid)
+        except Exception as e:
+            log("  объявление не прочитано, попробую в следующий раз:", rid, repr(e))
+            continue
+        posted = 0
+        if ok:
+            special = c.get("special", False)
+            stats = authority_stats(con, c["authority"], goods_only=not special)
+            prev = previous_attempts(con, c["authority"], c["title_hy"], rid)
+            send_telegram(cfg, format_new_post(c, info, cfg, stats, prev, special))
+            posted, sent = 1, sent + 1
+        remember_cft(con, rid, c, min_price, posted)
+    log(f"Новые объявления: на сайте {len(ids)}, отправлено {sent}")
+
+
+def cmd_seed(con, api, cfg):
+    now = dt.datetime.now()
+    start = now - dt.timedelta(days=cfg["HISTORY_DAYS"])
+    total = 0
+    d = start
+    while d < now:                       # по 15 дней, чтобы не делать огромных запросов
+        d2 = min(d + dt.timedelta(days=15), now)
+        tenders = [t for t in api.bid_report(d, d2)
+                   if is_goods_code(t.get("code")) or is_special(cfg, t.get("authorityName"), t.get("code"))]
+        total += len(store_results(con, api, tenders, report=False))
+        log(f"  история {d:%d.%m}–{d2:%d.%m}: всего {total}")
+        d = d2
+    log(f"История загружена: {total} закупок")
+
+
+def cmd_run(con, api, cfg):
+    first_run = con.execute("SELECT COUNT(*) FROM results").fetchone()[0] == 0
+    if first_run:
+        log("Первый запуск: загружаю историю за", cfg["HISTORY_DAYS"], "дней (10–20 минут)…")
+        cmd_seed(con, api, cfg)
+    first_new = con.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 0
+    ok = True
+    for name, job in (("итоги", lambda: job_results(con, api, cfg)),
+                      ("новые", lambda: job_new(con, api, cfg,
+                                                FIRST_RUN_POSTS if first_new else MAX_POSTS_PER_RUN, first_new))):
+        try:
+            job()
+        except Exception as e:
+            ok = False
+            log("ОШИБКА в", name, repr(e))
+    return ok
+
+
+# ---------------------------------------------------------------- тестовый запуск
+
+def telegram_check(cfg):
+    base = f"https://api.telegram.org/bot{cfg['TELEGRAM_TOKEN']}"
+    me = requests.get(base + "/getMe", timeout=30).json()
+    if not me.get("ok"):
+        raise RuntimeError("токен не подходит — проверьте секрет TELEGRAM_BOT_TOKEN")
+    bot = me["result"]
+    ch = requests.get(base + "/getChat", params={"chat_id": cfg["CHAT_ID"]}, timeout=30).json()
+    if not ch.get("ok"):
+        raise RuntimeError(f"бот @{bot['username']} не видит канал {cfg['CHAT_ID']} — "
+                           f"проверьте название канала и что бот добавлен в него администратором")
+    mem = requests.get(base + "/getChatMember", params={"chat_id": cfg["CHAT_ID"], "user_id": bot["id"]},
+                       timeout=30).json()
+    st = (mem.get("result") or {})
+    if st.get("status") not in ("administrator", "creator") or st.get("can_post_messages") is False:
+        raise RuntimeError(f"бот @{bot['username']} не администратор канала {cfg['CHAT_ID']} или не может публиковать")
+    return f"бот @{bot['username']} — администратор канала {cfg['CHAT_ID']}"
+
+
+def cmd_test(api, cfg):
+    """Проверяет все источники и Telegram. В канал ничего не отправляет."""
+    report, sample = [], None
+
+    def step(title, fn):
+        try:
+            res = fn()
+            report.append(f"✅ {title}: {res}")
+            return True
+        except Exception as e:
+            report.append(f"❌ {title}: {e!r}" if not isinstance(e, RuntimeError) else f"❌ {title}: {e}")
+            return False
+
+    if cfg["TELEGRAM_TOKEN"]:
+        step("Telegram", lambda: telegram_check(cfg))
+    else:
+        report.append("❌ Telegram: не найден секрет TELEGRAM_BOT_TOKEN (Settings → Secrets and variables → Actions)")
+    step("armeps.am, раздел «Заявки»",
+         lambda: f"доступен, процедур: {api.post_json('/public/bid-report/count', {'filter': {}})}")
+    ids = []
+
+    def get_ids():
+        ids.extend(api.latest_cft_ids())
+        if not ids:
+            raise RuntimeError("список пуст")
+        return f"найдено последних объявлений: {len(ids)}"
+    step("armeps.am, список объявлений", get_ids)
+
+    def find_sample():
+        nonlocal sample
+        tried = 0
+        for rid in ids[:25]:
+            tried += 1
+            c, info, min_price, ok = check_cft(api, cfg, rid)
+            if info and info["lots"]:
+                sample = (c, info)
+                cheap = sum(1 for l in info["lots"] if l["price"] <= cfg["MAX_LOT_PRICE"])
+                return (f"прочитана смета: «{c['title_ru'][:60]}» — лотов {len(info['lots'])}, "
+                        f"из них до лимита {cheap}")
+        raise RuntimeError(f"в {tried} последних объявлениях не удалось прочитать смету")
+    if ids:
+        step("Документы и сметы", find_sample)
+
+    recent = []
+
+    def history():
+        now = dt.datetime.now()
+        recent.extend(api.bid_report(now - dt.timedelta(days=30), now))
+        t = [x for x in recent if is_goods_code(x.get("code"))
+             and (x.get("tenderSubmissionDeadline") or 0) >= (now - dt.timedelta(days=3)).timestamp() * 1000]
+        if not t:
+            return "за 3 дня закупок товаров с закрытым приёмом нет"
+        sup = api.suppliers(t[0]["id"])
+        return f"закупок товаров за 3 дня: {len(t)}, пример: «{norm_text(t[0]['title'])[:50]}» — заявок {len(sup)}"
+    step("Итоги приёма заявок", history)
+
+    def special():
+        if not cfg["ALWAYS_SHOW"]:
+            return "отключено"
+        t = [x for x in recent if is_special(cfg, x.get("authorityName"), x.get("code"))]
+        if not t:
+            return "за 30 дней закупок с закрытым приёмом не найдено"
+        name = pick_ru_title(t[0].get("titleRu"), t[0].get("titleEn"), t[0].get("title"))
+        return f"закупок за 30 дней: {len(t)}, последняя: «{norm_text(name)[:60]}» ({norm_text(t[0].get('code'))})"
+    if recent:
+        step("Атомная станция", special)
+
+    text = "## Тестовый запуск — отчёт\n\n" + "\n\n".join(report)
+    if sample:
+        c, info = sample
+        text += "\n\n### Так будет выглядеть пост\n\n```\n" + \
+            re.sub(r"<[^>]+>", "", html.unescape(format_new_post(c, info, cfg, None, [], c.get("special", False)))) + \
+            "\n```\n"
+    text += "\n\nВ канал ничего не отправлено."
+    print(text)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+    return all(r.startswith("✅") for r in report)
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "run"
+    cfg = load_settings()
+    api = Armeps()
+    if cmd == "test":
+        if not cfg["CHAT_ID"]:
+            sys.exit("Не заполнен канал TELEGRAM_CHANNEL.")
+        sys.exit(0 if cmd_test(api, cfg) else 1)
+    missing = [n for n, k in (("TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN"), ("TELEGRAM_CHANNEL", "CHAT_ID")) if not cfg[k]]
+    if missing:
+        sys.exit("Не заполнено: " + ", ".join(missing) + " (Settings → Secrets and variables → Actions).")
+    if cmd == "run":
+        con = db_connect()
+        sys.exit(0 if cmd_run(con, api, cfg) else 1)
+    sys.exit("Неизвестная команда. Используйте: test или run")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

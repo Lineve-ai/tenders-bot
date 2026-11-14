@@ -1,0 +1,297 @@
+"""Проверка бота на образцах страниц armeps.am без выхода в интернет: python tests/test_bot.py"""
+import io, os, sys, zipfile, datetime as dt, tempfile
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bot"))
+import tenderbot as tb
+
+W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+
+
+def make_docx(paras_before, tables, paras_after):
+    def p(t): return f"<w:p><w:r><w:t xml:space=\"preserve\">{t}</w:t></w:r></w:p>"
+    def tbl(rows):
+        return "<w:tbl>" + "".join("<w:tr>" + "".join(f"<w:tc>{p(c)}</w:tc>" for c in r) + "</w:tr>" for r in rows) + "</w:tbl>"
+    body = "".join(p(x) for x in paras_before) + "".join(tbl(t) for t in tables) + "".join(p(x) for x in paras_after)
+    xml = f'<?xml version="1.0" encoding="UTF-8"?><w:document {W}><w:body>{body}</w:body></w:document>'
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", "<Types/>")
+        z.writestr("word/document.xml", xml)
+    return b.getvalue()
+
+
+RU_DOCX = make_docx(
+    ["ОБЪЯВЛЕНИЕ О ЗАПРОСЕ КОТИРОВОК", "Код процедуры ԵՔ-ԳՀԱՊՁԲ-26/48"],
+    [[["Лотов", "Наименование лота", "которые сгруппированы в лоты", "Цена закупки Арм Драм"],
+      ["1", "40 000", "цветочные горшки"]],
+     [["N/N", "НАИМЕНОВАНИЕ", "код CPV", "технические характеристики", "единица измерения", "цена за единицу",
+       "общая стоимость", "общее количество", "адрес", "срок"],
+      ["1", "39298300/1", "цветочные горшки", "Горшок не менее 15 литров", "штук", "", "", "4",
+       "Административный район Ачапняк, ул. Ара Саргсяна, 5", "21 календарный день со дня вступления договора в силу."]]],
+    ["Размер обеспечения договора составляет 10 процентов от цены закупки."])
+
+HY_DOCX = make_docx(
+    ["ՀԱՅՏԱՐԱՐՈՒԹՅՈՒՆ"],
+    [[["Չափաբաժինների", "Չափաբաժնի անվանումը", "համարները", "գնման  գինը ՀՀ դրամ"],
+      ["1", "864 000", "Անվադող  185-75- R16c"], ["2", "156 000", "Անվադող  195-75-R16c"],
+      ["3", "280 000", "Հակասառիչ հեղուկ (անտիֆրիզ)"], ["4", "7 144 000", "Ավտոբուս"]],
+     [["Ապրանքի", "անվանումը", "չափման միավորը", "միավոր գինը", "ընդհանուր քանակը", "հասցեն", "Ժամկետը"],
+      ["1", "Անվադող", "հատ", "", "36", "ք.Բերդ", "Պայմանագիրն ուժի մեջ մտնելու օրվանից 21-րդ օրը ներառյալ:"]]],
+    ["Պայմանագրի ապահովման չափը կազմում է գնման գնի 10 տոկոսը"])
+
+NPP_DOCX = make_docx(
+    ["ОБЪЯВЛЕНИЕ О ЗАПРОСЕ КОТИРОВОК", "Код процедуры ՀԱԷԿ-ԳՀԾՁԲ-28/26"],
+    [[["Лотов", "Наименование лота", "Цена закупки Арм Драм"],
+      ["1", "25 000 000", "Анализ турбинного и трансформаторных масел"]]],
+    ["Размер обеспечения договора составляет 10 процентов от цены закупки."])
+
+C4T = """<c4t procedure="open" eval-type="prompt.lowest.price" num-of-lots="0" cftid="12547600" round="1">
+  <envelope type="proofDocs">
+    <section id="1792560611360" level="1" pos="1">
+      <label>Պիտանելիության չափորոշիչ</label>
+      <criterion level="2" pos="1" id="1792560715991" mandatory="1" type="file" size="10">
+        <label>1 ընթացակարգին մասնակցելու դիմում-հայտարարություն` համաձայն հավելված N 1-ի.</label>
+        <threshold>1</threshold>
+        <value />
+      </criterion>
+      <criterion level="2" pos="2" id="1792560760004" mandatory="1" type="file" size="10">
+        <label>` առաջարկվող ապրանքի ամբողջական նկարագիրը` համաձայն հավելված N 1.1-ի.</label>
+        <threshold>1</threshold>
+        <value />
+      </criterion>
+    </section>
+  </envelope>
+  <envelope type="technical" />
+  <envelope type="financial">
+    <label />
+    <criterion type="numeric" id="1792560795982" mandatory="1" level="1" pos="1">
+      <label>գնային առաջարկ` համաձայն հավելված N 2-ի:</label>
+      <prices> <price year="0" /> </prices>
+    </criterion>
+  </envelope>
+  <pub-key>MIGf</pub-key>
+</c4t>""".encode("utf-8")
+
+NPP = "Հայկական ատոմային էլեկտրակայան ՓԲԸ"
+FUT = (dt.datetime.now() + dt.timedelta(days=7)).strftime("%d/%m/%Y 17:00")
+
+
+def view_page(title_hy, title_ru, code, ptype="Supplies", proc="Request for Quotations", cpv="44221100-Windows",
+              authority="ՀՀ Տավուշի մարզի Նոյեմբերյանի համայնքապետարան", deadline=FUT):
+    return f'''<dl class="Grid"> <dt>Tender submission deadline in (days/hours):</dt> <dd> 7/2 </dd>
+<dt>Name of Contracting Authority:</dt> <dd><a href="/epps/prepareViewCAOrganisation.do?id=1409"> {authority} </a> </dd>
+<dt>Title:</dt> <dd>{title_hy}</dd> <dt>Title (EN):</dt> <dd>Procurement of things</dd> <dt>Title (RU):</dt> <dd>{title_ru}</dd>
+<dt>CfT Id:</dt> <dd> {code} </dd> <dt>Procurement Type:</dt> <dd>{ptype}</dd> <dt>Procedure:</dt> <dd>{proc}</dd>
+<dt>CPV Codes:</dt> <dd> {cpv}<br/> </dd> <dt> Inclusion of e-Auctions:</dt> <dd> No </dd> <dt>Estimated value (AMD):</dt> <dd> </dd>
+<dt>Time-limit for receipt of tenders or requests to participate:</dt> <dd> {deadline} </dd>
+<dt>Date of Publication/Invitation :</dt> <dd> 30/10/2026 12:40 </dd> </dl>'''
+
+
+ROW = '<tr> <td>1</td> <td> <a href="/epps/cft/prepareViewCfTWS.do?resourceId={rid}">t</a> </td> <td> a </td> </tr>'
+QUICK = '<script>document.sortForm.masterKey.value = "f1ccca9339c0d3ec:602fe31a:1a18c4dd040:-4c1a";</script>' + ROW.format(rid=999)
+LIST75 = "".join(ROW.format(rid=r) for r in [101, 102, 103, 104])
+
+PAGES = {
+    101: view_page("Նոյեմբերյանի համայնքապետարանի կարիքների համար մետաղապլաստե պատուհանների ձեռք բերում",
+                   "Закупка металлопластиковых окон для нужд муниципалитета Ноемберяна.", "ՀՀՏՄՆՀՀ-ԳՀԱՊՁԲ-26/08"),
+    102: view_page("Բերդի համայնքապետարանի կարիքների համար տրանսպորտային նյութերի ձեռքբերում", "ОБЪЯВЛЕНИЕ",
+                   "ԲՀ-ԳՀԱՊՁԲ-26/61", authority="ՀՀ Տավուշի մարզի Բերդի  համայնքապետարան", cpv="34351500-Tyres"),
+    103: view_page("ծառայություն", "Услуги", "X-ԳՀԾՁԲ-26/1", ptype="Services"),
+    104: view_page("վառելիք", "Топливо", "X-ԳՀԱՊՁԲ-26/2", cpv="09134100-Diesel"),
+    # атомная станция: услуги и дорогой лот — обычный фильтр их бы отсеял
+    105: view_page("յուղերի անալիզ", "Выполнение полного анализа турбинного и трансформаторных масел",
+                   "ՀԱԷԿ-ԳՀԾՁԲ-28/26", ptype="Services", cpv="71900000-Laboratory services", authority=NPP),
+    # атомная станция, но закупка у единственного поставщика — не показываем
+    106: view_page("մեկ անձ", "Закупка у одного лица", "ՀԱԷԿ-ՄԱԱՊՁԲ-26/3", proc="Negotiated procedure without notice",
+                   authority=NPP),
+}
+DOCS = {
+    101: '<a href="#" onclick="downloadDocForAnonymous(5001)">NOTICE.docx</a><a href="#" onclick="downloadDocForAnonymous(5002)">приглашение.docx</a><a href="#" onclick="downloadDocForAnonymous(5003)">c4t_101_1.xml</a>',
+    102: '<a href="#" onclick="downloadDocForAnonymous(6001)">Հրավեր ENG.docx</a><a href="#" onclick="downloadDocForAnonymous(6002)">Հրավեր 26-61.docx</a><a href="#" onclick="downloadDocForAnonymous(6003)">c4t_102_1.xml</a>',
+    105: '<a href="#" onclick="downloadDocForAnonymous(7001)">Hraver ruseren.docx</a>',
+}
+FILES = {5002: RU_DOCX, 5003: C4T, 6002: HY_DOCX, 6003: C4T, 7001: NPP_DOCX}
+
+
+def ms(d): return int(d.timestamp() * 1000)
+
+
+NOW = dt.datetime.now()
+RFQ = "cft.procedure.type.request.for.quotations"
+BID = [
+    # прошлая сорванная попытка закупки окон (тот же заказчик, то же название) -> бот узнаёт повтор
+    {"id": "t1", "armepsId": 90, "authorityName": "ՀՀ Տավուշի մարզի Նոյեմբերյանի համայնքապետարան", "code": "ՀՀՏՄՆՀՀ-ԳՀԱՊՁԲ-26/07",
+     "title": "Նոյեմբերյանի համայնքապետարանի կարիքների համար մետաղապլաստե պատուհանների ձեռք բերում", "titleRu": "Закупка металлопластиковых окон", "titleEn": "Windows",
+     "state": "CANCELLED", "procedureType": RFQ, "tenderSubmissionDeadline": ms(NOW - dt.timedelta(days=1))},
+    {"id": "t2", "armepsId": 91, "authorityName": "Երևանի քաղաքապետարան", "code": "ԵՔ-ԳՀԱՊՁԲ-26/48", "title": "ծաղկամաններ",
+     "titleRu": "Announcement and invitation to purchase flower pots", "titleEn": "Объявление и приглашение на приобретение цветочные горшки",
+     "state": "EVALUATION", "procedureType": RFQ, "tenderSubmissionDeadline": ms(NOW - dt.timedelta(hours=5))},
+    {"id": "t3", "armepsId": 92, "authorityName": "X", "code": "X-ԳՀԱՊՁԲ-26/9", "title": "x", "titleRu": "три участника", "titleEn": "",
+     "state": "EVALUATION", "procedureType": RFQ, "tenderSubmissionDeadline": ms(NOW - dt.timedelta(hours=5))},
+    {"id": "t4", "armepsId": 93, "authorityName": "Y", "code": "Y-ԳՀԾՁԲ-26/9", "title": "services", "titleRu": "услуги", "titleEn": "",
+     "state": "EVALUATION", "procedureType": RFQ, "tenderSubmissionDeadline": ms(NOW - dt.timedelta(hours=5))},
+    # атомная станция, услуги, 4 участника -> попадает в историю, но не в посты
+    {"id": "t7", "armepsId": 97, "authorityName": NPP, "code": "ՀԱԷԿ-ԳՀԾՁԲ-24/26", "title": "գազային սարքավորումներ",
+     "titleRu": "Ремонт газового оборудования", "titleEn": "", "state": "EVALUATION", "procedureType": RFQ,
+     "tenderSubmissionDeadline": ms(NOW - dt.timedelta(hours=6))},
+]
+SUP = {"t1": [], "t2": [{"supplierName": "Լիանա Դավթյան Դավթի ԱՁ"}],
+       "t3": [{"supplierName": "a"}, {"supplierName": "b"}, {"supplierName": "c"}], "t4": [],
+       "t7": [{"supplierName": "a"}, {"supplierName": "b"}, {"supplierName": "c"}, {"supplierName": "d"}]}
+
+
+class Resp:
+    def __init__(self, text=None, content=None, js=None, status=200):
+        self.text = text if text is not None else (content.decode("utf-8", "ignore") if content else "")
+        self.content = content if content is not None else (self.text.encode())
+        self._js = js; self.status_code = status
+    def raise_for_status(self): pass
+    def json(self): return self._js
+
+
+class FakeSession:
+    def __init__(self): self.headers = {}; self.calls = []
+    def get(self, url, params=None, timeout=None):
+        self.calls.append(("GET", url, params))
+        if "quickSearchAction" in url: return Resp(QUICK)
+        if "advancedSearchCFT" in url:
+            assert params["paging_results_per_page"] == "75" and params["masterKey"].startswith("f1ccca")
+            return Resp(LIST75)
+        if "changeLanguage" in url: return Resp("ok")
+        if "prepareViewCfTWS" in url: return Resp(PAGES[int(params["resourceId"])])
+        if "listContractDocuments" in url: return Resp(DOCS.get(int(params["resourceId"]), ""))
+        if "downloadContractDocument" in url: return Resp(content=FILES[int(params["documentId"])])
+        raise AssertionError(url)
+    def post(self, url, json=None, timeout=None):
+        self.calls.append(("POST", url, json))
+        if url.endswith("/list-tender"): return Resp(js={"status": 0, "data": BID})
+        if url.endswith("/retrieve-suppliers"): return Resp(js={"status": 0, "data": SUP[json["tenderId"]]})
+        if url.endswith("/count"): return Resp(js={"status": 0, "data": 1967})
+        raise AssertionError(url)
+
+
+sent = []
+tb.send_telegram = lambda cfg, text, session=None: sent.append(text)
+
+cfg = tb.load_settings({"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_CHANNEL": "tenders_am", "MAX_LOT_PRICE": ""})
+assert cfg["MAX_LOT_PRICE"] == 6000000 and cfg["EXCLUDE_CPV"] == ["09", "15", "33"] and cfg["CHAT_ID"] == "@tenders_am"
+
+# --- отдельные функции
+assert tb.parse_amount("40 000") == 40000 and tb.parse_amount("25200000") == 25200000
+assert tb.parse_amount("1,250,000.00") == 1250000 and tb.parse_amount("цветочные") is None
+t, x = tb.docx_tables_and_text(RU_DOCX); p = tb.parse_invitation(t, x)
+assert p["lots"] == [{"n": 1, "price": 40000, "name": "цветочные горшки"}], p
+assert p["term"].startswith("21 календарный") and p["contract_guarantee"] == 10, p
+t, x = tb.docx_tables_and_text(HY_DOCX); p = tb.parse_invitation(t, x)
+assert [l["price"] for l in p["lots"]] == [864000, 156000, 280000, 7144000], p
+assert tb.parse_c4t(C4T) == ["Заявление-декларация об участии", "Описание предлагаемого товара", "Ценовое предложение"]
+assert tb.norm_title("ՀՀՏՄՆՀՀ-ԳՀԱՊՁԲ-26/07 պատուհաններ") == tb.norm_title("պատուհաններ ՀՀՏՄՆՀՀ-ԳՀԱՊՁԲ-26/08")
+assert [d["name"] for d in tb.choose_invitations([{"id": 1, "name": "Հրավեր ENG.docx"}, {"id": 2, "name": "Hraver ruseren.docx"},
+        {"id": 3, "name": "Հրավեր 26-61.docx"}, {"id": 4, "name": "NOTICE.docx"}])] == ["Hraver ruseren.docx", "Հրավեր 26-61.docx"]
+# настоящие названия файлов атомной станции: приглашение на русском идёт первым, акты .doc — последними
+names = ["++ Акт о рем сторонними орг ГИ.doc", "++ Исполнительные документы.doc", "announcement-13-26.docx",
+         "Приглашение-13-26.docx", "հրավեր-13-26.docx", "Տ Գ- Տեխ․ պահանջ հայ.docx"]
+order = [d["name"] for d in tb.choose_invitations([{"id": i, "name": n} for i, n in enumerate(names)])]
+assert order[:3] == ["Приглашение-13-26.docx", "հրավեր-13-26.docx", "announcement-13-26.docx"], order
+assert order[-1].endswith(".doc") or order[-2].endswith(".doc"), order
+
+# сайт отвечает 503, потом оживает -> бот повторяет запрос
+class Flaky(FakeSession):
+    def __init__(self): super().__init__(); self.n = 0
+    def post(self, url, json=None, timeout=None):
+        self.n += 1
+        return Resp("down", status=503) if self.n < 3 else super().post(url, json=json, timeout=timeout)
+tb.RETRY_PAUSES = (0, 0)
+assert tb.Armeps(Flaky()).post_json("/public/bid-report/count", {"filter": {}}) == 1967
+class Dead(FakeSession):
+    def post(self, url, json=None, timeout=None): return Resp("down", status=503)
+try:
+    tb.Armeps(Dead()).post_json("/public/bid-report/count", {"filter": {}}); raise AssertionError("должна быть ошибка")
+except RuntimeError as e:
+    assert "503" in str(e)
+
+assert tb.is_special(cfg, NPP) and tb.is_special(cfg, "", "ՀԱԷԿ-ԳՀԱՊՁԲ-41/26")
+assert not tb.is_special(cfg, "Երևանի քաղաքապետարան", "ԵՔ-ԳՀԱՊՁԲ-26/48")
+assert tb.ptype_from_code("ՀԱԷԿ-ԳՀԾՁԲ-26/26") == "услуги" and tb.ptype_from_code("ՀԱԷԿ-ԳՀԱՇՁԲ-13/26") == "работы"
+assert tb.ptype_from_code("ՀԱԷԿ-ԲՄԱՊՁԲ-2/26") == "товары"
+off = tb.load_settings({"ALWAYS_SHOW": "нет"})
+assert not tb.is_special(off, NPP, "ՀԱԷԿ-ԳՀԱՊՁԲ-41/26")
+
+# --- первый запуск: история загружается молча, затем не больше 5 новых постов
+db = tempfile.mktemp(suffix=".db")
+con = tb.db_connect(db)
+api = tb.Armeps(FakeSession())
+assert tb.cmd_run(con, api, cfg) is True
+print(f"первый запуск: постов {len(sent)}")
+assert len(sent) == 2, sent                       # 2 подходящие закупки товаров, итогов при первом запуске нет
+assert sent[0].startswith("🔁") and "Прошлые попытки" in sent[0], sent[0]   # окна Ноемберяна = повтор
+assert "3 из 4" in sent[1] and "Дороже лимита: 1" in sent[1], sent[1]
+# услуги атомной станции попали в историю, обычные услуги — нет
+assert con.execute("SELECT n_bidders FROM results WHERE rid=97").fetchone() == (4,)
+assert con.execute("SELECT COUNT(*) FROM results WHERE rid=93").fetchone()[0] == 1   # записана, но не товар
+assert con.execute("SELECT goods FROM results WHERE rid=93").fetchone() == (0,)
+
+# --- второй запуск: ничего нового, дублей нет
+n = len(sent)
+tb.cmd_run(con, api, cfg)
+assert len(sent) == n, "дубли!"
+
+# --- появился свежий итог без заявок -> отдельный пост
+BID.append({"id": "t5", "armepsId": 95, "authorityName": "Մեծամորի համայնքապետարան", "code": "Z-ԳՀԱՊՁԲ-26/5", "title": "հայելիներ",
+            "titleRu": "Закупка зеркал", "titleEn": "", "state": "EVALUATION", "procedureType": RFQ,
+            "tenderSubmissionDeadline": ms(NOW - dt.timedelta(hours=1))})
+SUP["t5"] = []
+tb.cmd_run(con, api, cfg)
+assert len(sent) == n + 1 and "ЗАЯВОК НЕТ" in sent[-1] and "Закупка зеркал" in sent[-1], sent[-1]
+
+# --- атомная станция: новое объявление (услуги, 25 млн) публикуется, закупка у одного лица — нет
+LIST75 = "".join(ROW.format(rid=r) for r in [106, 105, 101, 102, 103, 104])
+n = len(sent)
+tb.cmd_run(con, api, cfg)
+assert len(sent) == n + 1, sent[n:]
+npp = sent[-1]
+print(npp, "\n" + "-" * 60)
+assert npp.startswith("⚛️") and "УСЛУГИ" in npp and "25 000 000 драм" in npp and "ՀԱԷԿ-ԳՀԾՁԲ-28/26" in npp, npp
+assert "История заказчика: закупок — 1, в среднем 4.0" in npp, npp
+
+# --- атомная станция: итог с одной заявкой по услугам тоже публикуется
+BID.append({"id": "t6", "armepsId": 96, "authorityName": NPP, "code": "ՀԱԷԿ-ԳՀԾՁԲ-26/26", "title": "աուդիտ",
+            "titleRu": "Услуга независимого аудита", "titleEn": "", "state": "EVALUATION", "procedureType": RFQ,
+            "tenderSubmissionDeadline": ms(NOW - dt.timedelta(hours=2))})
+SUP["t6"] = [{"supplierName": "Աուդիտ ՍՊԸ"}]
+n = len(sent)
+tb.cmd_run(con, api, cfg)
+assert len(sent) == n + 1, sent[n:]
+print(sent[-1], "\n" + "-" * 60)
+assert sent[-1].startswith("⚛️ Атомная станция, услуги") and "ОДНА ЗАЯВКА" in sent[-1] and "Աուդիտ ՍՊԸ" in sent[-1]
+n = len(sent); tb.cmd_run(con, api, cfg); assert len(sent) == n, "дубли!"
+
+# --- лимит первого запуска: из 8 подходящих публикуются 5, остальные запоминаются
+for r in range(201, 209):
+    PAGES[r] = PAGES[102]; DOCS[r] = DOCS[102]
+LIST75 = "".join(ROW.format(rid=r) for r in range(201, 209))
+sent.clear()
+db2 = tempfile.mktemp(suffix=".db"); con2 = tb.db_connect(db2)
+tb.job_new(con2, tb.Armeps(FakeSession()), cfg, limit=5, first_run=True)
+assert len(sent) == 5 and con2.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 8
+
+# --- много новых итогов сразу (загрузка истории в несколько потоков)
+many = [dict(BID[2], id=f"m{i}", armepsId=1000 + i) for i in range(30)]
+for m in many: SUP[m["id"]] = [{"supplierName": "a"}] * (m["armepsId"] % 3)
+db3 = tempfile.mktemp(suffix=".db"); con3 = tb.db_connect(db3)
+assert len(tb.store_results(con3, tb.Armeps(FakeSession()), many)) == 30
+assert con3.execute("SELECT COUNT(*), SUM(n_bidders) FROM results").fetchone() == (30, 30)
+
+# --- тестовый запуск: отчёт, в канал ничего не уходит
+class TgResp:
+    def __init__(self, js): self._js = js
+    def json(self): return self._js
+def fake_get(url, params=None, timeout=None):
+    if url.endswith("/getMe"): return TgResp({"ok": True, "result": {"id": 42, "username": "tenders_am_bot"}})
+    if url.endswith("/getChat"): return TgResp({"ok": True, "result": {"id": -100}})
+    if url.endswith("/getChatMember"): return TgResp({"ok": True, "result": {"status": "administrator", "can_post_messages": True}})
+    raise AssertionError(url)
+tb.requests.get = fake_get
+sent.clear()
+ok = tb.cmd_test(tb.Armeps(FakeSession()), cfg)
+assert ok and not sent
+print("ALL OK")

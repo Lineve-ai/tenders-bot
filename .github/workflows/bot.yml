@@ -1,0 +1,77 @@
+name: Тендеры → Telegram
+
+on:
+  # Расписание: каждый час с 8:07 до 22:07 по Еревану (время в GitHub — UTC, Ереван = UTC+4).
+  # Пока выключено: включается после проверки тестового запуска.
+  # schedule:
+  #   - cron: "7 4-18 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Тестовый запуск (в канал ничего не уйдёт)"
+        type: boolean
+        default: false
+  # При каждом изменении кода — автоматический тестовый запуск (в канал ничего не уходит)
+  push:
+    branches: [main]
+    paths:
+      - "bot/**"
+      - "tests/**"
+      - ".github/workflows/bot.yml"
+
+concurrency:
+  group: tenders-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TZ: Asia/Yerevan
+      TEST_MODE: ${{ github.event_name == 'push' || inputs.dry_run == true }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      # Канал. Чтобы поменять без правки файла: Settings → Secrets and variables → Actions → Variables → TELEGRAM_CHANNEL
+      TELEGRAM_CHANNEL: ${{ vars.TELEGRAM_CHANNEL || '@tenders_am' }}
+      MAX_LOT_PRICE: ${{ vars.MAX_LOT_PRICE }}
+      ALWAYS_SHOW: ${{ vars.ALWAYS_SHOW }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Установить библиотеки
+        run: pip install --quiet requests
+
+      - name: Проверка кода на образцах страниц
+        if: ${{ env.TEST_MODE == 'true' }}
+        run: python tests/test_bot.py > /dev/null && echo "Код в порядке"
+
+      - name: Тестовый запуск
+        if: ${{ env.TEST_MODE == 'true' }}
+        run: python bot/tenderbot.py test
+
+      # «Память» бота (какие закупки уже видел) хранится в кеше GitHub между запусками
+      - name: Восстановить память бота
+        if: ${{ env.TEST_MODE != 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: data/tenders.db
+          key: tenders-db-${{ github.run_id }}
+          restore-keys: tenders-db-
+
+      - name: Запуск бота
+        if: ${{ env.TEST_MODE != 'true' }}
+        run: python bot/tenderbot.py run
+
+      - name: Сохранить память бота
+        if: ${{ always() && env.TEST_MODE != 'true' && hashFiles('data/tenders.db') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: data/tenders.db
+          key: tenders-db-${{ github.run_id }}
