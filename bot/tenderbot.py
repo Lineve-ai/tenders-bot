@@ -39,6 +39,8 @@ HTTP_TIMEOUT = 60
 FIRST_RUN_POSTS = 5          # при самом первом запуске опубликовать столько, остальное запомнить
 MAX_POSTS_PER_RUN = 20       # не больше стольких постов за один запуск
 RETRY_PAUSES = (5, 20)       # паузы между повторами запроса, секунды
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/130.0.0.0 Safari/537.36")
 # Заказчики, чьи закупки показываются все (товары, услуги, работы, любая цена).
 # Сравнивается с названием заказчика и кодом закупки. По умолчанию — атомная станция.
 DEFAULT_ALWAYS_SHOW = "ատոմային էլեկտրակայան|ՀԱԷԿ"
@@ -142,10 +144,10 @@ def pick_ru_title(t_ru, t_en, t_hy):
 
 
 def parse_amount(s):
-    s = (s or "").replace("\xa0", " ").strip()
+    s = (s or "").strip()
     if not re.fullmatch(r"[\d\s.,]+", s) or not re.search(r"\d", s):
         return None
-    s = s.replace(" ", "")
+    s = re.sub(r"\s", "", s)             # любые пробелы, включая неразрывные
     if re.search(r"[.,]\d{2}$", s):        # копейки в конце: 1,250,000.00
         s = s[:-3]
     s = s.replace(",", "").replace(".", "")
@@ -210,7 +212,10 @@ FOOD_FUEL_MED = re.compile(r"վառելիք|դիզել|բենզին|սնունդ
 class Armeps:
     def __init__(self, session=None):
         self.s = session or requests.Session()
-        self.s.headers["User-Agent"] = "Mozilla/5.0 (tenderbot)"
+        # Заголовки как у обычного браузера: иначе сайт отвечает ошибкой 500
+        # на скачивание файлов с русскими названиями.
+        self.s.headers["User-Agent"] = BROWSER_UA
+        self.s.headers["Accept-Language"] = "ru,en;q=0.9,hy;q=0.8"
         self._lang_set = False
         self._session_open = False
 
@@ -432,6 +437,7 @@ DOC_NAMES = [
     (r"դիմում|հայտարարագ", "Заявление-декларация об участии"),
     (r"նկարագ", "Описание предлагаемого товара"),
     (r"գնային առաջարկ", "Ценовое предложение"),
+    (r"գինն? առանց ԱԱՀ", "Ценовое предложение: цена без НДС (приложение 2)"),
     (r"գործակալության պայմանագ", "Агентский договор (только если участвуете через агента)"),
     (r"համատեղ գործունեության", "Договор о совместной деятельности (только если участвуете вместе с другой фирмой)"),
     (r"լիազոր", "Доверенность"),
@@ -451,6 +457,9 @@ def parse_c4t(xml_bytes):
         if not label:
             continue
         ru = next((r for pat, r in DOC_NAMES if re.search(pat, label, re.I)), None)
+        m = re.fullmatch(r"Հավելված\s*N?\s*([\d.․]+)", label, re.I)
+        if not ru and m:
+            ru = "Приложение " + m.group(1).replace("․", ".")
         item = ru or (label[:90] + ("…" if len(label) > 90 else ""))
         if item not in out:
             out.append(item)

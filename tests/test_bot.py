@@ -181,6 +181,10 @@ assert cfg["MAX_LOT_PRICE"] == 6000000 and cfg["EXCLUDE_CPV"] == ["09", "15", "3
 # --- отдельные функции
 assert tb.parse_amount("40 000") == 40000 and tb.parse_amount("25200000") == 25200000
 assert tb.parse_amount("1,250,000.00") == 1250000 and tb.parse_amount("цветочные") is None
+assert tb.parse_amount("19\u202f000\xa0000") == 19000000 and tb.parse_amount("72000") == 72000
+assert tb.parse_c4t("""<c4t><criterion><label>Հավելված 1․1</label></criterion><criterion><label>Գինն առանց ԱԱՀ-ի, որին պարտադիր կցվում է հավելված 2-ը</label></criterion></c4t>""".encode()) == \
+    ["Приложение 1.1", "Ценовое предложение: цена без НДС (приложение 2)"]
+assert "Chrome" in tb.Armeps(FakeSession()).s.headers["User-Agent"]
 t, x = tb.docx_tables_and_text(RU_DOCX); p = tb.parse_invitation(t, x)
 assert p["lots"] == [{"n": 1, "price": 40000, "name": "цветочные горшки"}], p
 assert p["term"].startswith("21 календарный") and p["contract_guarantee"] == 10, p
