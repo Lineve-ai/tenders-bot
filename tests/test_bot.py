@@ -295,6 +295,12 @@ def fake_get(url, params=None, timeout=None):
     raise AssertionError(url)
 tb.requests.get = fake_get
 sent.clear()
-ok = tb.cmd_test(tb.Armeps(FakeSession()), cfg)
+PAGES[97] = PAGES[105]; DOCS[97] = DOCS[105]; PAGES[96] = PAGES[105]; DOCS[96] = DOCS[105]
+import contextlib
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    ok = tb.cmd_test(tb.Armeps(FakeSession()), cfg)
+print(buf.getvalue())
 assert ok and not sent
+assert "смета прочитана, лотов: 1" in buf.getvalue() and "АТОМНАЯ СТАНЦИЯ — УСЛУГИ" in buf.getvalue()
 print("ALL OK")

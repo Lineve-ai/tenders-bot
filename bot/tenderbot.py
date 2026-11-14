@@ -432,6 +432,8 @@ DOC_NAMES = [
     (r"դիմում|հայտարարագ", "Заявление-декларация об участии"),
     (r"նկարագ", "Описание предлагаемого товара"),
     (r"գնային առաջարկ", "Ценовое предложение"),
+    (r"գործակալության պայմանագ", "Агентский договор (только если участвуете через агента)"),
+    (r"համատեղ գործունեության", "Договор о совместной деятельности (только если участвуете вместе с другой фирмой)"),
     (r"լիազոր", "Доверенность"),
     (r"երաշխիք", "Гарантия"),
     (r"հավաստագ|սերտիֆիկ", "Сертификат"),
@@ -831,20 +833,27 @@ def cmd_test(api, cfg):
 
     def find_sample():
         nonlocal sample
-        tried = 0
-        for rid in ids[:25]:
+        tried, read = 0, 0
+        for rid in ids[:30]:
             tried += 1
             c, info, min_price, ok = check_cft(api, cfg, rid)
-            if info and info["lots"]:
+            if not (info and info["lots"]):
+                continue
+            read += 1
+            if sample is None or ok:
                 sample = (c, info)
-                cheap = sum(1 for l in info["lots"] if l["price"] <= cfg["MAX_LOT_PRICE"])
-                return (f"прочитана смета: «{c['title_ru'][:60]}» — лотов {len(info['lots'])}, "
-                        f"из них до лимита {cheap}")
-        raise RuntimeError(f"в {tried} последних объявлениях не удалось прочитать смету")
+            if ok or read >= 4:          # лучше показать закупку, которая реально попала бы в канал
+                break
+        if sample is None:
+            raise RuntimeError(f"в {tried} последних объявлениях не удалось прочитать смету")
+        c, info = sample
+        cheap = sum(1 for l in info["lots"] if l["price"] <= cfg["MAX_LOT_PRICE"])
+        return (f"прочитана смета: «{c['title_ru'][:60]}» — лотов {len(info['lots'])}, "
+                f"из них до лимита {cheap}")
     if ids:
         step("Документы и сметы", find_sample)
 
-    recent = []
+    recent, special_sample = [], []
 
     def history():
         now = dt.datetime.now()
@@ -864,16 +873,35 @@ def cmd_test(api, cfg):
         if not t:
             return "за 30 дней закупок с закрытым приёмом не найдено"
         name = pick_ru_title(t[0].get("titleRu"), t[0].get("titleEn"), t[0].get("title"))
-        return f"закупок за 30 дней: {len(t)}, последняя: «{norm_text(name)[:60]}» ({norm_text(t[0].get('code'))})"
+        msg = f"закупок за 30 дней: {len(t)}, последняя: «{norm_text(name)[:60]}» ({norm_text(t[0].get('code'))})"
+        for x in t[:4]:                  # пробуем прочитать смету из документов станции
+            rid = x.get("armepsId")
+            if not rid:
+                continue
+            try:
+                c = api.cft_details(rid)
+                c["rid"] = rid
+                c["title_ru"] = pick_ru_title(c["title_ru"], c["title_en"], c["title_hy"])
+                c["special"] = True
+                info = analyse_documents(api, rid)
+            except Exception as e:
+                log("  закупка станции не прочитана:", rid, repr(e))
+                continue
+            if info["lots"]:
+                special_sample.append((c, info))
+                return msg + f"; смета прочитана, лотов: {len(info['lots'])}"
+        return msg + "; смету из документов прочитать не удалось (в посте будет ссылка на документы)"
     if recent:
         step("Атомная станция", special)
 
     text = "## Тестовый запуск — отчёт\n\n" + "\n\n".join(report)
+    def plain(c, info):
+        return re.sub(r"<[^>]+>", "", html.unescape(format_new_post(c, info, cfg, None, [], c.get("special", False))))
     if sample:
-        c, info = sample
-        text += "\n\n### Так будет выглядеть пост\n\n```\n" + \
-            re.sub(r"<[^>]+>", "", html.unescape(format_new_post(c, info, cfg, None, [], c.get("special", False)))) + \
-            "\n```\n"
+        text += "\n\n### Так будет выглядеть пост\n\n```\n" + plain(*sample) + "\n```\n"
+    if special_sample:
+        text += "\n\n### Так будет выглядеть пост атомной станции (пример на уже закрытой закупке)\n\n```\n" + \
+            plain(*special_sample[0]) + "\n```\n"
     text += "\n\nВ канал ничего не отправлено."
     print(text)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
