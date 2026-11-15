@@ -37,6 +37,14 @@ DB_PATH = os.environ.get("TENDERS_DB") or os.path.join(ROOT, "data", "tenders.db
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 HTTP_TIMEOUT = 60
 SEARCH_TIMEOUT = 180         # поиск объявлений на сайте отвечает медленно
+OPEN_PAGE_SIZE = 500         # сколько открытых закупок запрашивать за раз
+# Поля формы расширенного поиска /epps/viewCFTSAction.do: статус «идёт приём заявок», остальное пусто
+OPEN_FILTER = {
+    "title": "", "uniqueId": "", "contractAuthority": "", "status": "cft.status.tender.submission",
+    "contractType": "", "procedure": "", "submissionFromDate": "", "submissionUntilDate": "",
+    "description": "", "CPVCodes": "", "cpvLabels": "", "estimatedValueMin": "", "estimatedValueMax": "",
+    "tenderOpeningFromDate": "", "tenderOpeningUntilDate": "",
+}
 FIRST_RUN_POSTS = 5          # при самом первом запуске опубликовать столько, остальное запомнить
 MAX_POSTS_PER_RUN = 20       # не больше стольких постов за один запуск
 RETRY_PAUSES = (5, 20)       # паузы между повторами запроса, секунды
@@ -102,8 +110,19 @@ def db_connect(path=DB_PATH):
         rid INTEGER PRIMARY KEY, code TEXT, authority TEXT, title TEXT, norm TEXT,
         goods INTEGER, single_source INTEGER, state TEXT, deadline TEXT,
         n_bidders INTEGER, bidders TEXT, reported INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
     """)
     return con
+
+
+def meta_get(con, key):
+    row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def meta_set(con, key, value):
+    con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (key, str(value)))
+    con.commit()
 
 
 # ---------------------------------------------------------------- helpers
@@ -219,6 +238,7 @@ class Armeps:
         self.s.headers["Accept-Language"] = "ru,en;q=0.9,hy;q=0.8"
         self._lang_set = False
         self._session_open = False
+        self.list_complete = False
 
     def _request(self, fn, url, timeout=HTTP_TIMEOUT, **kw):
         """Запрос с повторами: сайт закупок иногда отвечает 502/503 или не отвечает вовсе."""
@@ -257,30 +277,66 @@ class Armeps:
             self._session_open = True
 
     # --- новые объявления
-    def latest_cft_ids(self, per_page=75):
+    def _page_ids(self, master_key, action, per_page="", page="", quick="null", criteria="null"):
+        params = {
+            "subKey": "results['entriesCollection']", "masterKey": master_key,
+            "paths": "results['entriesCollection']", "currentPath": "results[entriesCollection]",
+            "actionKind": action, "sortByField": "", "selectedPos": "", "hiddenPos": "",
+            "paging_results_per_page": str(per_page), "paging_go_to_page": str(page),
+            "type": "cft", "quickSearch": quick, "searchCriteria": criteria,
+        }
+        h = self.get("/epps/pageIterator/advancedSearchCFT.do", params=params, timeout=SEARCH_TIMEOUT).text
+        return cft_ids_in(h)
+
+    def open_cft_ids(self):
+        """Все закупки, по которым сейчас идёт приём заявок (расширенный поиск по статусу).
+        Это быстрее и надёжнее общего поиска: сайт перебирает несколько сотен закупок, а не 29 тысяч."""
         self.open_session()
-        # Поиск на сайте медленный (10–60 секунд и больше), поэтому ждём дольше обычного
+        h = self._request(self.s.post, BASE + "/epps/viewCFTSAction.do", data=OPEN_FILTER,
+                          timeout=SEARCH_TIMEOUT).text
+        first = cft_ids_in(h)
+        m = re.search(r'masterKey\.value = "([^"]+)"', h)
+        if not m:
+            return first, False
+        try:
+            ids = self._page_ids(m.group(1), "paging_results_per_page", per_page=OPEN_PAGE_SIZE)
+            page = 2
+            while len(ids) >= OPEN_PAGE_SIZE * (page - 1) and page <= 6:      # на случай, если открытых больше 500
+                more = self._page_ids(m.group(1), "paging_go_to_page", per_page=OPEN_PAGE_SIZE, page=page)
+                if not set(more) - set(ids):
+                    break
+                ids += [x for x in more if x not in ids]
+                page += 1
+        except Exception as e:
+            log("  полный список открытых закупок не открылся, беру первую страницу:", repr(e)[:150])
+            return first, False
+        return (ids or first), bool(ids)
+
+    def quick_search_ids(self, per_page=75):
+        """Запасной способ: общий поиск, самые новые объявления. На сайте он очень медленный (до 2 минут)."""
+        self.open_session()
         h = self.get("/epps/quickSearchAction.do", params={"searchSelect": "1", "searchInput": ""},
                      timeout=SEARCH_TIMEOUT).text
-        first_page = h
+        first = cft_ids_in(h)
         m = re.search(r'masterKey\.value = "([^"]+)"', h)
         if m:
-            params = {
-                "subKey": "results['entriesCollection']", "masterKey": m.group(1),
-                "paths": "results['entriesCollection']", "currentPath": "results[entriesCollection]",
-                "actionKind": "paging_results_per_page", "sortByField": "", "selectedPos": "",
-                "hiddenPos": "", "paging_results_per_page": str(per_page), "paging_go_to_page": "",
-                "type": "cft", "quickSearch": "true", "searchCriteria": "",
-            }
             try:
-                h = self.get("/epps/pageIterator/advancedSearchCFT.do", params=params, timeout=SEARCH_TIMEOUT).text
-            except Exception as e:      # длинный список не открылся — берём 10 самых новых с первой страницы
+                return self._page_ids(m.group(1), "paging_results_per_page", per_page=per_page,
+                                      quick="true", criteria="") or first
+            except Exception as e:
                 log("  список из 75 объявлений не открылся, беру первые 10:", repr(e)[:150])
-                h = first_page
-        ids = [int(x) for x in re.findall(r"prepareViewCfTWS\.do\?resourceId=(\d+)", h)]
-        if not ids:
-            ids = [int(x) for x in re.findall(r"prepareViewCfTWS\.do\?resourceId=(\d+)", first_page)]
-        return list(dict.fromkeys(ids))
+        return first
+
+    def latest_cft_ids(self):
+        """Номера объявлений, самые новые первыми. list_complete = получен ли полный список открытых закупок."""
+        self.list_complete = False
+        try:
+            ids, self.list_complete = self.open_cft_ids()
+            if ids:
+                return ids
+        except Exception as e:
+            log("  поиск открытых закупок не ответил, пробую общий поиск:", repr(e)[:150])
+        return self.quick_search_ids()
 
     def cft_details(self, rid):
         self.set_english()
@@ -315,6 +371,10 @@ class Armeps:
 
 
 # ---------------------------------------------------------------- parsing
+
+def cft_ids_in(h):
+    return list(dict.fromkeys(int(x) for x in re.findall(r"prepareViewCfTWS\.do\?resourceId=(\d+)", h)))
+
 
 def parse_cft_page(h):
     fields = {}
@@ -740,7 +800,17 @@ def check_cft(api, cfg, rid):
 
 def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
     ids = api.latest_cft_ids()          # самые новые первыми
+    complete = getattr(api, "list_complete", False)
     sent = 0
+    if complete and not first_run and not meta_get(con, "open_list"):
+        # Бот перешёл с «75 последних объявлений» на полный список открытых закупок.
+        # Старые открытые закупки запоминаем без публикации, чтобы не завалить канал.
+        fresh = [rid for rid in ids if not con.execute("SELECT 1 FROM cft WHERE rid=?", (rid,)).fetchone()]
+        for rid in fresh:
+            remember_cft(con, rid)
+        meta_set(con, "open_list", dt.datetime.now().isoformat())
+        log(f"Полный список открытых закупок: на сайте {len(ids)}, запомнено без публикации {len(fresh)}")
+        return
     for rid in ids:
         if con.execute("SELECT 1 FROM cft WHERE rid=?", (rid,)).fetchone():
             continue
@@ -762,7 +832,10 @@ def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
             send_telegram(cfg, format_new_post(c, info, cfg, stats, prev, special))
             posted, sent = 1, sent + 1
         remember_cft(con, rid, c, min_price, posted)
-    log(f"Новые объявления: на сайте {len(ids)}, отправлено {sent}")
+    if complete and not meta_get(con, "open_list"):
+        meta_set(con, "open_list", dt.datetime.now().isoformat())
+    log(f"Новые объявления: открытых на сайте {len(ids)}, отправлено {sent}"
+        + ("" if complete else " (полный список не открылся, взяты только самые новые)"))
 
 
 def cmd_seed(con, api, cfg):
@@ -847,7 +920,9 @@ def cmd_test(api, cfg):
         ids.extend(api.latest_cft_ids())
         if not ids:
             raise RuntimeError("список пуст")
-        return f"найдено последних объявлений: {len(ids)}"
+        if api.list_complete:
+            return f"закупок с открытым приёмом заявок: {len(ids)}"
+        return f"полный список не открылся, найдено последних объявлений: {len(ids)}"
     step("armeps.am, список объявлений", get_ids)
 
     def find_sample():

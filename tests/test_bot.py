@@ -157,15 +157,20 @@ class FakeSession:
         if "quickSearchAction" in url:      # как на настоящем сайте: без захода на главную поиск отвечает ошибкой 500
             return Resp(QUICK) if getattr(self, "home", False) else Resp("An error has occurred", status=500)
         if "advancedSearchCFT" in url:
-            assert params["paging_results_per_page"] == "75" and params["masterKey"].startswith("f1ccca")
+            assert params["masterKey"].startswith("f1ccca")
+            if params["actionKind"] == "paging_go_to_page": return Resp("")
+            assert params["paging_results_per_page"] in ("75", "500")
             return Resp(LIST75)
         if "changeLanguage" in url: return Resp("ok")
         if "prepareViewCfTWS" in url: return Resp(PAGES[int(params["resourceId"])])
         if "listContractDocuments" in url: return Resp(DOCS.get(int(params["resourceId"]), ""))
         if "downloadContractDocument" in url: return Resp(content=FILES[int(params["documentId"])])
         raise AssertionError(url)
-    def post(self, url, json=None, timeout=None):
-        self.calls.append(("POST", url, json))
+    def post(self, url, json=None, data=None, timeout=None):
+        self.calls.append(("POST", url, json or data))
+        if url.endswith("/epps/viewCFTSAction.do"):      # расширенный поиск: закупки с открытым приёмом заявок
+            assert data["status"] == "cft.status.tender.submission" and getattr(self, "home", False)
+            return Resp(QUICK)
         if url.endswith("/list-tender"): return Resp(js={"status": 0, "data": BID})
         if url.endswith("/retrieve-suppliers"): return Resp(js={"status": 0, "data": SUP[json["tenderId"]]})
         if url.endswith("/count"): return Resp(js={"status": 0, "data": 1967})
@@ -204,24 +209,35 @@ assert order[-1].endswith(".doc") or order[-2].endswith(".doc"), order
 # сайт отвечает 503, потом оживает -> бот повторяет запрос
 class Flaky(FakeSession):
     def __init__(self): super().__init__(); self.n = 0
-    def post(self, url, json=None, timeout=None):
+    def post(self, url, json=None, data=None, timeout=None):
         self.n += 1
-        return Resp("down", status=503) if self.n < 3 else super().post(url, json=json, timeout=timeout)
+        return Resp("down", status=503) if self.n < 3 else super().post(url, json=json, data=data, timeout=timeout)
 tb.RETRY_PAUSES = (0, 0)
 assert tb.Armeps(Flaky()).post_json("/public/bid-report/count", {"filter": {}}) == 1967
 class Dead(FakeSession):
-    def post(self, url, json=None, timeout=None): return Resp("down", status=503)
+    def post(self, url, json=None, data=None, timeout=None): return Resp("down", status=503)
 try:
     tb.Armeps(Dead()).post_json("/public/bid-report/count", {"filter": {}}); raise AssertionError("должна быть ошибка")
 except RuntimeError as e:
     assert "503" in str(e)
 
-# длинный список объявлений не открылся -> бот берёт 10 самых новых с первой страницы
+# обычный путь: полный список закупок с открытым приёмом заявок
+a = tb.Armeps(FakeSession())
+assert a.latest_cft_ids() == [101, 102, 103, 104] and a.list_complete
+# длинный список не открылся -> бот берёт самые новые с первой страницы и помечает список как неполный
 class SlowList(FakeSession):
     def get(self, url, params=None, timeout=None):
         if "advancedSearchCFT" in url: raise tb.requests.Timeout("Read timed out")
         return super().get(url, params=params, timeout=timeout)
-assert tb.Armeps(SlowList()).latest_cft_ids() == [999]
+a = tb.Armeps(SlowList())
+assert a.latest_cft_ids() == [999] and not a.list_complete
+# поиск открытых закупок не отвечает совсем -> запасной общий поиск
+class NoOpenSearch(FakeSession):
+    def post(self, url, json=None, data=None, timeout=None):
+        if "viewCFTSAction" in url: raise tb.requests.ConnectionError("Remote end closed connection")
+        return super().post(url, json=json, data=data, timeout=timeout)
+a = tb.Armeps(NoOpenSearch())
+assert a.latest_cft_ids() == [101, 102, 103, 104] and not a.list_complete
 
 assert tb.is_special(cfg, NPP) and tb.is_special(cfg, "", "ՀԱԷԿ-ԳՀԱՊՁԲ-41/26")
 assert not tb.is_special(cfg, "Երևանի քաղաքապետարան", "ԵՔ-ԳՀԱՊՁԲ-26/48")
@@ -287,6 +303,25 @@ sent.clear()
 db2 = tempfile.mktemp(suffix=".db"); con2 = tb.db_connect(db2)
 tb.job_new(con2, tb.Armeps(FakeSession()), cfg, limit=5, first_run=True)
 assert len(sent) == 5 and con2.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 8
+
+# --- переход на полный список: в памяти уже есть закупки, отметки о переходе нет ->
+#     старые открытые закупки запоминаются без публикации, новые после этого публикуются
+LIST75 = "".join(ROW.format(rid=r) for r in [102, 101])
+sent.clear()
+db4 = tempfile.mktemp(suffix=".db"); con4 = tb.db_connect(db4)
+tb.remember_cft(con4, 555)
+tb.job_new(con4, tb.Armeps(FakeSession()), cfg)
+assert not sent and con4.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 3 and tb.meta_get(con4, "open_list")
+PAGES[301] = PAGES[102]; DOCS[301] = DOCS[102]
+LIST75 = "".join(ROW.format(rid=r) for r in [301, 102, 101])
+tb.job_new(con4, tb.Armeps(FakeSession()), cfg)
+assert len(sent) == 1 and "ԲՀ-ԳՀԱՊՁԲ-26/61" in sent[0], sent
+# если полный список не открылся, отметка о переходе не ставится
+db5 = tempfile.mktemp(suffix=".db"); con5 = tb.db_connect(db5); tb.remember_cft(con5, 555)
+PAGES[999] = PAGES[103]
+tb.job_new(con5, tb.Armeps(SlowList()), cfg)
+assert tb.meta_get(con5, "open_list") is None
+sent.clear()
 
 # --- много новых итогов сразу (загрузка истории в несколько потоков)
 many = [dict(BID[2], id=f"m{i}", armepsId=1000 + i) for i in range(30)]
