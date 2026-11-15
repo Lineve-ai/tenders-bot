@@ -249,6 +249,27 @@ assert "Заказчик не раскрывает цену закупки. Ло
 assert "в среднем 4.0 участника (🟡 конкуренция средняя), с 0–1 заявкой — 22" in post, post
 assert post.startswith("🆕"), post
 
+# Минобороны не показывается: ни новые объявления, ни итоги; другие заказчики (в том числе МВД) — показываются
+MODA = "ՀՀ պաշտպանության նախարարություն"
+assert tb.is_excluded(cfg, MODA, "ՀՀ ՊՆ-ԲՄԱՊՁԲ-26-1/11") and tb.is_excluded(cfg, "ՊՆ զորամաս", "ՀՀ ՊՆ-ԳՀԱՊՁԲ-27/3")
+assert not tb.is_excluded(cfg, "ՀՀ ներքին գործերի նախարարություն", "ՀՀ ՆԳՆ ԳՀԱՊՁԲ-2027/Է-3")
+assert not tb.is_excluded(cfg, NPP, "ՀԱԷԿ-ԳՀԱՊՁԲ-41/26")
+assert not tb.is_excluded(tb.load_settings({"EXCLUDE_AUTHORITY": "нет"}), MODA, "ՀՀ ՊՆ-ԲՄԱՊՁԲ-26-1/11")
+PAGES[401] = view_page("ապրանքներ", "товары", "ՀՀ ՊՆ-ԲՄԱՊՁԲ-26-1/11", authority=MODA, proc="Open")
+c, info, mp, ok = tb.check_cft(tb.Armeps(FakeSession()), cfg, 401)
+assert ok is False and info is None
+dbm = tempfile.mktemp(suffix=".db"); conm = tb.db_connect(dbm)
+tb.store_results(conm, tb.Armeps(FakeSession()), BID)                 # история есть
+BIDM = [{"id": "tm", "armepsId": 402, "authorityName": MODA, "code": "ՀՀ ՊՆ-ԳՀԱՊՁԲ-26/7", "title": "x", "titleRu": "товары МО",
+         "titleEn": "", "state": "EVALUATION", "procedureType": RFQ, "tenderSubmissionDeadline": ms(NOW - dt.timedelta(hours=1))}]
+SUP["tm"] = []
+class ModBid(FakeSession):
+    def post(self, url, json=None, data=None, timeout=None):
+        if url.endswith("/list-tender"): return Resp(js={"status": 0, "data": BIDM})
+        return super().post(url, json=json, data=data, timeout=timeout)
+sent.clear(); tb.job_results(conm, tb.Armeps(ModBid()), cfg)
+assert not sent and conm.execute("SELECT reported FROM results WHERE rid=402").fetchone() == (1,)
+
 # оценка конкуренции
 assert tb.competition_label(1.4, 12) == "🟢 конкуренция низкая" and tb.competition_label(6.2, 30) == "🔴 конкуренция высокая"
 assert tb.competition_label(3.3, 27) == "🟡 конкуренция средняя" and tb.competition_label(0.5, 2) == "мало данных"

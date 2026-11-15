@@ -53,6 +53,9 @@ BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHT
 # Заказчики, чьи закупки показываются все (товары, услуги, работы, любая цена).
 # Сравнивается с названием заказчика и кодом закупки. По умолчанию — атомная станция.
 DEFAULT_ALWAYS_SHOW = "ատոմային էլեկտրակայան|ՀԱԷԿ"
+# Заказчики, чьи закупки не показывать совсем. По умолчанию — Минобороны (цены не раскрывает).
+# Сравнивается с названием заказчика и кодом закупки (коды Минобороны начинаются с «ՀՀ ՊՆ»).
+DEFAULT_EXCLUDE_AUTHORITY = "պաշտպանության նախարարություն|ՀՀ ?ՊՆ[- ]"
 
 
 # ---------------------------------------------------------------- settings
@@ -72,6 +75,7 @@ def load_settings(env=None):
         "POST_IF_NO_PRICE": get("POST_IF_NO_PRICE", "yes"),   # публиковать, если смету не удалось прочитать
         "HISTORY_DAYS": get("HISTORY_DAYS", "90"),
         "ALWAYS_SHOW": get("ALWAYS_SHOW", DEFAULT_ALWAYS_SHOW),
+        "EXCLUDE_AUTHORITY": get("EXCLUDE_AUTHORITY", DEFAULT_EXCLUDE_AUTHORITY),
     }
     if cfg["CHAT_ID"] and not cfg["CHAT_ID"].startswith(("@", "-")) and not cfg["CHAT_ID"].isdigit():
         cfg["CHAT_ID"] = "@" + cfg["CHAT_ID"].replace("https://t.me/", "").replace("t.me/", "")
@@ -83,7 +87,18 @@ def load_settings(env=None):
         cfg["ALWAYS_SHOW"] = re.compile(cfg["ALWAYS_SHOW"], re.I) if cfg["ALWAYS_SHOW"] not in ("-", "no", "нет") else None
     except re.error:
         cfg["ALWAYS_SHOW"] = re.compile(DEFAULT_ALWAYS_SHOW, re.I)
+    try:
+        ex = cfg["EXCLUDE_AUTHORITY"]
+        cfg["EXCLUDE_AUTHORITY"] = re.compile(ex, re.I) if ex not in ("-", "no", "нет") else None
+    except re.error:
+        cfg["EXCLUDE_AUTHORITY"] = re.compile(DEFAULT_EXCLUDE_AUTHORITY, re.I)
     return cfg
+
+
+def is_excluded(cfg, authority, code=""):
+    """Заказчик из списка «не показывать» (Минобороны)."""
+    rx = cfg.get("EXCLUDE_AUTHORITY")
+    return bool(rx and rx.search(f"{authority or ''} {code or ''}"))
 
 
 def is_special(cfg, authority, code=""):
@@ -799,6 +814,9 @@ def job_results(con, api, cfg):
     sent = 0
     for r in store_results(con, api, tenders, report=True):
         special = is_special(cfg, r["authority_raw"], r["code"])
+        if is_excluded(cfg, r["authority_raw"], r["code"]) and not special:
+            con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
+            continue
         if not ((r["goods"] or special) and not r["single_source"] and r["n_bidders"] <= 1):
             con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
             continue
@@ -840,6 +858,8 @@ def check_cft(api, cfg, rid):
     c["rid"] = rid
     c["title_ru"] = pick_ru_title(c["title_ru"], c["title_en"], c["title_hy"])
     c["special"] = is_special(cfg, c["authority"], c["code"])
+    if is_excluded(cfg, c["authority"], c["code"]) and not c["special"]:
+        return c, None, None, False
     is_open = (c["deadline"] and dt.datetime.fromisoformat(c["deadline"]) > dt.datetime.now()
                and "negotiat" not in c["procedure"].lower())
     if c["special"]:
