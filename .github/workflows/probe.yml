@@ -1,0 +1,16 @@
+name: probe (временно)
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "команды для проверки сайта"
+        required: true
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - env:
+          SCRIPT: ${{ inputs.script }}
+        run: bash -c "$SCRIPT"
