@@ -427,7 +427,8 @@ def choose_invitations(docs):
             lang = 2
         # сначала файлы, похожие на приглашение; прочие приложения (акты, техзадания) — в конце
         return (0 if invitation.search(n) else 1, lang)
-    return sorted(cands, key=rank)
+    unique = list({d["name"]: d for d in reversed(cands)}.values())[::-1]   # один и тот же файл бывает выложен трижды
+    return sorted(unique, key=rank)
 
 
 def docx_tables_and_text(data):
@@ -471,7 +472,22 @@ def doc_to_docx(data):
 
 PRICE_HEADER = re.compile(r"цена закупки|գնման\s*գին|procurement price|purchase price", re.I)
 SPEC_HEADER = re.compile(r"единица измерения|չափման միավոր|unit of measure", re.I)
-TERM_CELL = re.compile(r"\d.*(календарн|рабоч|дн[яей]|օր)", re.I)
+# Срок поставки: число и сразу за ним «дней / календарных дней / օր», плюс слово про договор или поставку.
+# Так в срок не попадают описания товара вроде «срок годности 1 год со дня поставки».
+TERM_DAYS = re.compile(
+    r"\d+\s*[-–]?\s*(?:րդ|ին|ый|ой|го|ти|х)?\s*"
+    r"(?:календарн\w*|рабоч\w*|банковск\w*|օրացուցային|աշխատանքային|calendar|working|business)?\s*"
+    r"(?:дн(?:я|ей|и|ю)\b|день\b|օր\w*|days?\b)", re.I)
+TERM_CONTEXT = re.compile(r"договор|соглашени|вступлен|заключен|подписан|заказ|заявк|поставля|"
+                          r"պայմանագ|ուժի մեջ|կնք|պատվեր|contract|agreement|order", re.I)
+DASHES = re.compile(r"[-–—_.\s]{2,}")
+
+
+def find_term(row):
+    for c in reversed(row):             # срок стоит в последних столбцах таблицы
+        if c and len(c) < 250 and TERM_DAYS.search(c) and TERM_CONTEXT.search(c):
+            return c
+    return None
 
 
 def parse_invitation(tables, text):
@@ -490,12 +506,12 @@ def parse_invitation(tables, text):
                 if prices:
                     lots.append({"n": num, "price": prices[0],
                                  "name": max(names, key=len) if names else f"Лот {num}"})
+                elif names and any(DASHES.fullmatch(c) for c in cells[1:]):
+                    # заказчик (например, Минобороны) ставит прочерк вместо цены
+                    lots.append({"n": num, "price": None, "name": max(names, key=len)})
         if SPEC_HEADER.search(head) and not term:
             for r in rows[1:]:
-                for c in r:
-                    if TERM_CELL.search(c) and len(c) < 200:
-                        term = c
-                        break
+                term = find_term(r)
                 if term:
                     break
     g = (re.search(r"обеспечени[а-я]*\s+договора[^.]{0,80}?(\d{1,2})\s*процент", text, re.I)
@@ -592,11 +608,31 @@ def esc(s):
     return html.escape(s or "", quote=False)
 
 
+def competition_label(avg, count):
+    """Оценка конкуренции у заказчика по среднему числу участников."""
+    if count < 3:
+        return "мало данных"
+    if avg < 2:
+        return "🟢 конкуренция низкая"
+    if avg <= 4:
+        return "🟡 конкуренция средняя"
+    return "🔴 конкуренция высокая"
+
+
+def failed_attempts(prev):
+    """Из прошлых закупок с таким же названием оставляет сорванные: без заявок или отменённые.
+    Если одинаковых названий много, это шаблонное название (так делает Минобороны), а не повтор."""
+    if len(prev) >= 4:
+        return []
+    return [p for p in prev if p[1] == 0 or p[2] == "CANCELLED"]
+
+
 def history_lines(stats, prev):
     out = []
     if stats:
         out.append(f"История заказчика: {stats.get('what', 'закупок товаров')} — {stats['count']}, в среднем "
-                   f"{stats['avg']:.1f} участника, с 0–1 заявкой — {stats['low']}")
+                   f"{stats['avg']:.1f} участника ({competition_label(stats['avg'], stats['count'])}), "
+                   f"с 0–1 заявкой — {stats['low']}")
     if prev:
         out.append("Прошлые попытки этой закупки:")
         for d, n, st in prev[-4:]:
@@ -606,7 +642,11 @@ def history_lines(stats, prev):
 
 def format_new_post(c, info, cfg, stats, prev, special=False):
     limit = cfg["MAX_LOT_PRICE"]
-    cheap = [l for l in info["lots"] if l["price"] <= limit]
+    priced = [l for l in info["lots"] if l["price"] is not None]
+    cheap = [l for l in priced if l["price"] <= limit]
+
+    def price_of(l):
+        return money(l["price"]) if l["price"] is not None else "цена не указана"
     if special:
         kind = ptype_ru(c.get("ptype")) or "закупка"
         head = f"⚛️ <b>АТОМНАЯ СТАНЦИЯ — {kind.upper()}</b>" + (" · повторное объявление" if prev else "")
@@ -615,11 +655,18 @@ def format_new_post(c, info, cfg, stats, prev, special=False):
     lines = [head, "", f"<b>{esc(c['authority'])}</b>", esc(c["title_ru"]),
              f"Код: {esc(c['code'])} · {esc(procedure_ru(c['procedure']))}",
              f"Приём заявок до: <b>{fmt_date(c['deadline'])}</b>", ""]
-    if info["lots"] and special:
+    if info["lots"] and not priced:
+        shown = sorted(info["lots"], key=lambda l: l["n"])
+        lines.append(f"Заказчик не раскрывает цену закупки. Лотов: {len(shown)}:")
+        for l in shown[:15]:
+            lines.append(f"• {l['n']}. {esc(l['name'][:80])}")
+        if len(shown) > 15:
+            lines.append(f"…и ещё {len(shown) - 15}")
+    elif info["lots"] and special:
         shown = sorted(info["lots"], key=lambda l: l["n"])
         lines.append(f"Лотов: {len(shown)}, из них до {money(limit)} — {len(cheap)}:")
         for l in shown[:15]:
-            lines.append(f"• {l['n']}. {esc(l['name'][:80])} — {money(l['price'])}")
+            lines.append(f"• {l['n']}. {esc(l['name'][:80])} — {price_of(l)}")
         if len(shown) > 15:
             lines.append(f"…и ещё {len(shown) - 15}")
     elif info["lots"]:
@@ -628,8 +675,10 @@ def format_new_post(c, info, cfg, stats, prev, special=False):
             lines.append(f"• {l['n']}. {esc(l['name'][:80])} — {money(l['price'])}")
         if len(cheap) > 15:
             lines.append(f"…и ещё {len(cheap) - 15}")
-        if len(cheap) < len(info["lots"]):
-            lines.append(f"Дороже лимита: {len(info['lots']) - len(cheap)} лот(ов)")
+        if len(cheap) < len(priced):
+            lines.append(f"Дороже лимита: {len(priced) - len(cheap)} лот(ов)")
+        if len(priced) < len(info["lots"]):
+            lines.append(f"Без указанной цены: {len(info['lots']) - len(priced)} лот(ов)")
     else:
         lines.append("Смету не удалось прочитать автоматически — смотрите документы объявления.")
     if info["term"]:
@@ -670,12 +719,22 @@ def format_result_post(r, title, stats, prev, cheapest, special=False):
 
 def send_telegram(cfg, text, session=None):
     s = session or requests
-    r = s.post(f"https://api.telegram.org/bot{cfg['TELEGRAM_TOKEN']}/sendMessage",
-               data={"chat_id": cfg["CHAT_ID"], "text": text[:4000], "parse_mode": "HTML",
-                     "disable_web_page_preview": "true"}, timeout=30)
+    for attempt in (1, 2, 3):
+        r = s.post(f"https://api.telegram.org/bot{cfg['TELEGRAM_TOKEN']}/sendMessage",
+                   data={"chat_id": cfg["CHAT_ID"], "text": text[:4000], "parse_mode": "HTML",
+                         "disable_web_page_preview": "true"}, timeout=30)
+        if r.status_code == 429 and attempt < 3:        # Telegram просит подождать (слишком много сообщений подряд)
+            try:
+                wait = int(r.json().get("parameters", {}).get("retry_after", 30))
+            except Exception:
+                wait = 30
+            log(f"  Telegram просит подождать {wait} с")
+            time.sleep(min(wait, 120) + 1)
+            continue
+        break
     if r.status_code != 200:
         raise RuntimeError(f"Telegram ответил {r.status_code}: {r.text[:300]}")
-    time.sleep(1.5)
+    time.sleep(3)                       # не больше 20 сообщений в минуту в один канал
 
 
 # ---------------------------------------------------------------- jobs
@@ -756,7 +815,7 @@ def job_results(con, api, cfg):
                 con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
                 continue
         stats = authority_stats(con, r["authority_raw"], r["rid"], goods_only=not special)
-        prev = previous_attempts(con, r["authority_raw"], r["title"], r["rid"])
+        prev = failed_attempts(previous_attempts(con, r["authority_raw"], r["title"], r["rid"]))
         send_telegram(cfg, format_result_post(r, title, stats, prev, cheapest, special))
         con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
         con.commit()
@@ -791,7 +850,7 @@ def check_cft(api, cfg, rid):
     if not suitable:
         return c, None, None, False
     info = analyse_documents(api, rid)
-    prices = [l["price"] for l in info["lots"]]
+    prices = [l["price"] for l in info["lots"] if l["price"] is not None]
     min_price = min(prices) if prices else None
     ok = c["special"] or (min_price is not None and min_price <= cfg["MAX_LOT_PRICE"]) or \
         (min_price is None and cfg["POST_IF_NO_PRICE"])
@@ -828,7 +887,7 @@ def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
         if ok:
             special = c.get("special", False)
             stats = authority_stats(con, c["authority"], goods_only=not special)
-            prev = previous_attempts(con, c["authority"], c["title_hy"], rid)
+            prev = failed_attempts(previous_attempts(con, c["authority"], c["title_hy"], rid))
             send_telegram(cfg, format_new_post(c, info, cfg, stats, prev, special))
             posted, sent = 1, sent + 1
         remember_cft(con, rid, c, min_price, posted)
@@ -858,6 +917,13 @@ def cmd_run(con, api, cfg):
     if first_run:
         log("Первый запуск: загружаю историю за", cfg["HISTORY_DAYS"], "дней (10–20 минут)…")
         cmd_seed(con, api, cfg)
+    if not meta_get(con, "backlog_1"):
+        # Разово по просьбе хозяйки канала: закупки, которые бот запомнил, не читая, вернуть в обработку,
+        # чтобы подходящие из них дошли до канала (не больше MAX_POSTS_PER_RUN за запуск).
+        n = 0 if first_run else con.execute("DELETE FROM cft WHERE code IS NULL").rowcount
+        meta_set(con, "backlog_1", dt.datetime.now().isoformat())
+        if n:
+            log(f"Возвращаю в обработку ранее запомненные открытые закупки: {n}")
     first_new = con.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 0
     ok = True
     for name, job in (("итоги", lambda: job_results(con, api, cfg)),
@@ -931,7 +997,7 @@ def cmd_test(api, cfg):
         for rid in ids[:30]:
             tried += 1
             c, info, min_price, ok = check_cft(api, cfg, rid)
-            if not (info and info["lots"]):
+            if not (info and any(l["price"] is not None for l in info["lots"])):
                 continue
             read += 1
             if sample is None or ok:
@@ -941,7 +1007,7 @@ def cmd_test(api, cfg):
         if sample is None:
             raise RuntimeError(f"в {tried} последних объявлениях не удалось прочитать смету")
         c, info = sample
-        cheap = sum(1 for l in info["lots"] if l["price"] <= cfg["MAX_LOT_PRICE"])
+        cheap = sum(1 for l in info["lots"] if l["price"] is not None and l["price"] <= cfg["MAX_LOT_PRICE"])
         return (f"прочитана смета: «{c['title_ru'][:60]}» — лотов {len(info['lots'])}, "
                 f"из них до лимита {cheap}")
     if ids:

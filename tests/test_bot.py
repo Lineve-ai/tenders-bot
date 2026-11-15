@@ -221,6 +221,46 @@ try:
 except RuntimeError as e:
     assert "503" in str(e)
 
+# срок поставки: описание товара со «сроком годности … со дня поставки» сроком поставки не считается
+spec = ("Химический чистый или чыстый для анализа, бесцветные кристалы в массе белого цвета, растворимые в воде, "
+        "упаковка до 0,5кг, со сроком годности одного года со дня поставки")
+assert tb.find_term(["1", "24311900/1", "Хлорид аммоний", spec, "кг", "", "", "1", "г. Мецамор"]) is None
+row = ["1", "24311900/1", "Хлорид аммоний", spec, "кг", "", "", "1", "г. Мецамор",
+       "в течение 20 календарных дней после вступления договора в силу"]
+assert tb.find_term(row) == row[-1]
+assert tb.find_term(["x", "Պայմանագիրն ուժի մեջ մտնելու օրվանից 21-րդ օրը ներառյալ:"])
+assert tb.find_term(["Гарантийный срок не менее 12 месяцев со дня поставки"]) is None
+assert tb.find_term(["В течение 40 дней после вступления Соглашения в силу"])
+CHEM = make_docx([], [[["Лотов", "Наименование лота", "Цена закупки Арм Драм"], ["1", "2 200", "Хлорид аммоний"]],
+                      [["N", "НАИМЕНОВАНИЕ", "технические характеристики", "единица измерения", "срок"],
+                       ["1", "Хлорид аммоний", spec, "кг", "20 календарных дней со дня вступления договора в силу"]]], [])
+t, x = tb.docx_tables_and_text(CHEM); p = tb.parse_invitation(t, x)
+assert p["term"] == "20 календарных дней со дня вступления договора в силу", p
+
+# Минобороны ставит прочерк вместо цены: лоты читаются, цена «не раскрывается»
+MOD = make_docx([], [[["Չափաբաժնի", "Չափաբաժնի անվանումը"], ["համարը", "Գնման գինը(պլանավորված (կանխատեսվող) գնման գինը) /ՀՀ դրամ/", ""],
+                      ["1", "-----------", "սնուցման մարտկոց (մարտկոց BT70915-1/3AG)"], ["2", "-----------", "սնուցման մարտկոց (մարտկոց RCR123A)"]]], [])
+t, x = tb.docx_tables_and_text(MOD); p = tb.parse_invitation(t, x)
+assert [(l["n"], l["price"]) for l in p["lots"]] == [(1, None), (2, None)], p
+post = tb.format_new_post({"authority": "ՀՀ պաշտպանության նախարարություն", "title_ru": "մարտկոցներ", "code": "ՀՀ ՊՆ-ԲՄԱՊՁԲ-27-22/2",
+                           "procedure": "Open", "deadline": "2026-12-14T10:00:00", "rid": 1, "ptype": "Supplies"},
+                          dict(p, docs_needed=[]), cfg, {"count": 71, "low": 22, "avg": 4.0, "what": "закупок товаров"}, [])
+assert "Заказчик не раскрывает цену закупки. Лотов: 2:" in post and "None" not in post, post
+assert "в среднем 4.0 участника (🟡 конкуренция средняя), с 0–1 заявкой — 22" in post, post
+assert post.startswith("🆕"), post
+
+# оценка конкуренции
+assert tb.competition_label(1.4, 12) == "🟢 конкуренция низкая" and tb.competition_label(6.2, 30) == "🔴 конкуренция высокая"
+assert tb.competition_label(3.3, 27) == "🟡 конкуренция средняя" and tb.competition_label(0.5, 2) == "мало данных"
+
+# повтор — только если прошлая попытка сорвалась; шаблонные названия (много одинаковых) повтором не считаются
+assert tb.failed_attempts([("2026-10-15", 10, "EVALUATION"), ("2026-11-06", 6, "EVALUATION")]) == []
+assert tb.failed_attempts([("2026-10-15", 0, "EVALUATION"), ("2026-11-06", 6, "EVALUATION")]) == [("2026-10-15", 0, "EVALUATION")]
+assert tb.failed_attempts([("2026-10-15", 3, "CANCELLED")]) == [("2026-10-15", 3, "CANCELLED")]
+assert tb.failed_attempts([("d", 0, "CANCELLED")] * 4) == []
+# один и тот же файл выложен трижды -> читаем один раз
+assert len(tb.choose_invitations([{"id": i, "name": "ԲՄԱՊՁԲ-27-22.2 հրավեր.docx"} for i in range(3)])) == 1
+
 # обычный путь: полный список закупок с открытым приёмом заявок
 a = tb.Armeps(FakeSession())
 assert a.latest_cft_ids() == [101, 102, 103, 104] and a.list_complete
@@ -321,6 +361,19 @@ db5 = tempfile.mktemp(suffix=".db"); con5 = tb.db_connect(db5); tb.remember_cft(
 PAGES[999] = PAGES[103]
 tb.job_new(con5, tb.Armeps(SlowList()), cfg)
 assert tb.meta_get(con5, "open_list") is None
+sent.clear()
+
+# --- разовая публикация ранее запомненных закупок: строки без кода возвращаются в обработку
+db6 = tempfile.mktemp(suffix=".db"); con6 = tb.db_connect(db6)
+tb.store_results(con6, tb.Armeps(FakeSession()), BID)               # история уже есть -> это не первый запуск
+tb.remember_cft(con6, 101); tb.remember_cft(con6, 102)                # запомнены без чтения
+tb.remember_cft(con6, 103, {"code": "X-ԳՀԾՁԲ-26/1", "cpv": []})       # уже прочитана и отсеяна
+tb.meta_set(con6, "open_list", "1")
+LIST75 = "".join(ROW.format(rid=r) for r in [103, 102, 101])
+sent.clear()
+assert tb.cmd_run(con6, tb.Armeps(FakeSession()), cfg)
+assert len(sent) == 2 and tb.meta_get(con6, "backlog_1"), sent
+tb.cmd_run(con6, tb.Armeps(FakeSession()), cfg); assert len(sent) == 2, "дубли!"
 sent.clear()
 
 # --- много новых итогов сразу (загрузка истории в несколько потоков)
