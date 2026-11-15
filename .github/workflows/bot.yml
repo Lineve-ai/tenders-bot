@@ -1,9 +1,9 @@
 name: Тендеры → Telegram
 
 on:
-  # Расписание: каждый час с 8:07 до 22:07 по Еревану (время в GitHub — UTC, Ереван = UTC+4).
+  # Расписание: каждый час с 8:12 до 22:12 по Еревану (время в GitHub — UTC, Ереван = UTC+4).
   schedule:
-    - cron: "7 4-18 * * *"
+    - cron: "12 4-18 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
