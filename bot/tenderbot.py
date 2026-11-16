@@ -48,6 +48,7 @@ OPEN_FILTER = {
 FIRST_RUN_POSTS = 5          # при самом первом запуске опубликовать столько, остальное запомнить
 MAX_POSTS_PER_RUN = 20       # не больше стольких постов за один запуск
 RETRY_PAUSES = (5, 20)       # паузы между повторами запроса, секунды
+SITE_DOWN_ALERT = 6          # после стольких запусков подряд со сбоем сайта запуск помечается неудачным
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
               "Chrome/130.0.0.0 Safari/537.36")
 # Заказчики, чьи закупки показываются все (товары, услуги, работы, любая цена).
@@ -945,16 +946,34 @@ def cmd_run(con, api, cfg):
         if n:
             log(f"Возвращаю в обработку ранее запомненные открытые закупки: {n}")
     first_new = con.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 0
-    ok = True
+    bug, site_down = False, False
     for name, job in (("итоги", lambda: job_results(con, api, cfg)),
                       ("новые", lambda: job_new(con, api, cfg,
                                                 FIRST_RUN_POSTS if first_new else MAX_POSTS_PER_RUN, first_new))):
         try:
             job()
         except Exception as e:
-            ok = False
-            log("ОШИБКА в", name, repr(e))
-    return ok
+            if is_site_outage(e):
+                site_down = True
+                log("Сайт закупок не отвечает (", name, "):", repr(e)[:160], "— попробую в следующий запуск")
+            else:
+                bug = True
+                log("ОШИБКА в", name, repr(e))
+    # Сбой сайта — не ошибка бота: запуск считается успешным, чтобы GitHub не слал письма о каждом сбое.
+    # Но если сайт не отвечает много запусков подряд, запуск помечается неудачным, чтобы это заметили.
+    streak = int(meta_get(con, "site_down_streak") or 0) + 1 if site_down else 0
+    meta_set(con, "site_down_streak", streak)
+    if streak >= SITE_DOWN_ALERT:
+        log(f"Сайт закупок не отвечает уже {streak} запусков подряд")
+        return False
+    return not bug
+
+
+def is_site_outage(e):
+    """Сбой на стороне armeps.am: сайт не ответил, оборвал соединение или вернул ошибку сервера."""
+    if isinstance(e, (requests.ConnectionError, requests.Timeout)):
+        return True
+    return isinstance(e, RuntimeError) and str(e).startswith("сайт ответил")
 
 
 # ---------------------------------------------------------------- тестовый запуск

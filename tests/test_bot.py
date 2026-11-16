@@ -397,6 +397,28 @@ assert len(sent) == 2 and tb.meta_get(con6, "backlog_1"), sent
 tb.cmd_run(con6, tb.Armeps(FakeSession()), cfg); assert len(sent) == 2, "дубли!"
 sent.clear()
 
+# --- сайт закупок недоступен: запуск не считается неудачным, пока сбой не повторится 6 раз подряд
+class SiteDown(FakeSession):
+    def post(self, url, json=None, data=None, timeout=None):
+        if "viewCFTSAction" in url: return Resp("down", status=503)
+        return super().post(url, json=json, data=data, timeout=timeout)
+    def get(self, url, params=None, timeout=None):
+        if "quickSearchAction" in url: return Resp("down", status=500)
+        return super().get(url, params=params, timeout=timeout)
+db7 = tempfile.mktemp(suffix=".db"); con7 = tb.db_connect(db7)
+tb.store_results(con7, tb.Armeps(FakeSession()), BID); tb.meta_set(con7, "backlog_1", "1"); tb.remember_cft(con7, 1)
+results = [tb.cmd_run(con7, tb.Armeps(SiteDown()), cfg) for _ in range(6)]
+assert results == [True] * 5 + [False], results
+assert tb.cmd_run(con7, tb.Armeps(FakeSession()), cfg) is True and tb.meta_get(con7, "site_down_streak") == "0"
+# ошибка самого бота (не сайта) — запуск неудачный сразу
+class Broken(FakeSession):
+    def get(self, url, params=None, timeout=None):
+        if "prepareViewCfTWS" in url: raise ValueError("bug")
+        return super().get(url, params=params, timeout=timeout)
+assert tb.is_site_outage(RuntimeError("сайт ответил 503")) and tb.is_site_outage(tb.requests.ConnectionError("x"))
+assert not tb.is_site_outage(RuntimeError("Telegram ответил 400")) and not tb.is_site_outage(ValueError("bug"))
+sent.clear()
+
 # --- много новых итогов сразу (загрузка истории в несколько потоков)
 many = [dict(BID[2], id=f"m{i}", armepsId=1000 + i) for i in range(30)]
 for m in many: SUP[m["id"]] = [{"supplierName": "a"}] * (m["armepsId"] % 3)
