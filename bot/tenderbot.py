@@ -945,6 +945,7 @@ def cmd_run(con, api, cfg):
         meta_set(con, "backlog_1", dt.datetime.now().isoformat())
         if n:
             log(f"Возвращаю в обработку ранее запомненные открытые закупки: {n}")
+    requeue_after_limit_raise(con, cfg)
     first_new = con.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 0
     bug, site_down = False, False
     for name, job in (("итоги", lambda: job_results(con, api, cfg)),
@@ -967,6 +968,19 @@ def cmd_run(con, api, cfg):
         log(f"Сайт закупок не отвечает уже {streak} запусков подряд")
         return False
     return not bug
+
+
+def requeue_after_limit_raise(con, cfg):
+    """Если лимит цены лота подняли, открытые закупки, отсеянные из-за прежнего лимита,
+    возвращаются в обработку: подходящие опубликуются (не больше MAX_POSTS_PER_RUN за запуск)."""
+    new_limit = cfg["MAX_LOT_PRICE"]
+    old_limit = int(meta_get(con, "price_limit") or 6000000)
+    if new_limit > old_limit:
+        n = con.execute("DELETE FROM cft WHERE posted=0 AND min_lot_price>? AND min_lot_price<=? AND deadline>?",
+                        (old_limit, new_limit, dt.datetime.now().isoformat())).rowcount
+        log(f"Лимит цены поднят с {money(old_limit)} до {money(new_limit)}: возвращаю в обработку {n} закупок")
+    if new_limit != old_limit or meta_get(con, "price_limit") is None:
+        meta_set(con, "price_limit", new_limit)
 
 
 def is_site_outage(e):

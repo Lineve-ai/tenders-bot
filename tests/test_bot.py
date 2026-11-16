@@ -419,6 +419,20 @@ assert tb.is_site_outage(RuntimeError("сайт ответил 503")) and tb.is_
 assert not tb.is_site_outage(RuntimeError("Telegram ответил 400")) and not tb.is_site_outage(ValueError("bug"))
 sent.clear()
 
+# --- лимит подняли: отсеянные по цене открытые закупки возвращаются в обработку, остальные — нет
+db8 = tempfile.mktemp(suffix=".db"); con8 = tb.db_connect(db8)
+fut = (dt.datetime.now() + dt.timedelta(days=5)).isoformat(); past = (dt.datetime.now() - dt.timedelta(days=1)).isoformat()
+for rid, price, posted, dl in [(1, 10_000_000, 0, fut), (2, 40_000_000, 0, fut), (3, 10_000_000, 0, past),
+                               (4, 2_000_000, 1, fut), (5, None, 0, fut), (6, 8_000_000, 1, fut)]:
+    tb.remember_cft(con8, rid, {"code": f"C{rid}", "deadline": dl}, price, posted)
+tb.requeue_after_limit_raise(con8, tb.load_settings({"MAX_LOT_PRICE": "30000000"}))
+assert sorted(r[0] for r in con8.execute("SELECT rid FROM cft")) == [2, 3, 4, 5, 6]
+assert tb.meta_get(con8, "price_limit") == "30000000"
+tb.requeue_after_limit_raise(con8, tb.load_settings({"MAX_LOT_PRICE": "30000000"}))   # повторно — ничего не меняется
+assert con8.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 5
+tb.requeue_after_limit_raise(con8, tb.load_settings({"MAX_LOT_PRICE": "3000000"}))    # лимит снизили — только запоминаем
+assert con8.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 5 and tb.meta_get(con8, "price_limit") == "3000000"
+
 # --- много новых итогов сразу (загрузка истории в несколько потоков)
 many = [dict(BID[2], id=f"m{i}", armepsId=1000 + i) for i in range(30)]
 for m in many: SUP[m["id"]] = [{"supplierName": "a"}] * (m["armepsId"] % 3)
