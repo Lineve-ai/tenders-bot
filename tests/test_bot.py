@@ -188,22 +188,22 @@ assert tb.parse_amount("40 000") == 40000 and tb.parse_amount("25200000") == 252
 assert tb.parse_amount("1,250,000.00") == 1250000 and tb.parse_amount("цветочные") is None
 assert tb.parse_amount("19\u202f000\xa0000") == 19000000 and tb.parse_amount("72000") == 72000
 assert tb.parse_c4t("""<c4t><criterion><label>Հավելված 1․1</label></criterion><criterion><label>Գինն առանց ԱԱՀ-ի, որին պարտադիր կցվում է հավելված 2-ը</label></criterion></c4t>""".encode()) == \
-    ["Приложение 1.1", "Ценовое предложение: цена без НДС (приложение 2)"]
+    ["Հավելված 1.1", "Գնային առաջարկ՝ գինն առանց ԱԱՀ-ի (հավելված 2)"]
 assert "Chrome" in tb.Armeps(FakeSession()).s.headers["User-Agent"]
 t, x = tb.docx_tables_and_text(RU_DOCX); p = tb.parse_invitation(t, x)
 assert p["lots"] == [{"n": 1, "price": 40000, "name": "цветочные горшки"}], p
 assert p["term"].startswith("21 календарный") and p["contract_guarantee"] == 10, p
 t, x = tb.docx_tables_and_text(HY_DOCX); p = tb.parse_invitation(t, x)
 assert [l["price"] for l in p["lots"]] == [864000, 156000, 280000, 7144000], p
-assert tb.parse_c4t(C4T) == ["Заявление-декларация об участии", "Описание предлагаемого товара", "Ценовое предложение"]
+assert tb.parse_c4t(C4T) == ["Մասնակցության դիմում-հայտարարություն", "Առաջարկվող ապրանքի նկարագիր", "Գնային առաջարկ"]
 assert tb.norm_title("ՀՀՏՄՆՀՀ-ԳՀԱՊՁԲ-26/07 պատուհաններ") == tb.norm_title("պատուհաններ ՀՀՏՄՆՀՀ-ԳՀԱՊՁԲ-26/08")
 assert [d["name"] for d in tb.choose_invitations([{"id": 1, "name": "Հրավեր ENG.docx"}, {"id": 2, "name": "Hraver ruseren.docx"},
-        {"id": 3, "name": "Հրավեր 26-61.docx"}, {"id": 4, "name": "NOTICE.docx"}])] == ["Hraver ruseren.docx", "Հրավեր 26-61.docx"]
-# настоящие названия файлов атомной станции: приглашение на русском идёт первым, акты .doc — последними
+        {"id": 3, "name": "Հրավեր 26-61.docx"}, {"id": 4, "name": "NOTICE.docx"}])] == ["Հրավեր 26-61.docx", "Hraver ruseren.docx"]
+# настоящие названия файлов атомной станции: приглашение на армянском идёт первым, акты .doc — последними
 names = ["++ Акт о рем сторонними орг ГИ.doc", "++ Исполнительные документы.doc", "announcement-13-26.docx",
          "Приглашение-13-26.docx", "հրավեր-13-26.docx", "Տ Գ- Տեխ․ պահանջ հայ.docx"]
 order = [d["name"] for d in tb.choose_invitations([{"id": i, "name": n} for i, n in enumerate(names)])]
-assert order[:3] == ["Приглашение-13-26.docx", "հրավեր-13-26.docx", "announcement-13-26.docx"], order
+assert order[:3] == ["հրավեր-13-26.docx", "Приглашение-13-26.docx", "announcement-13-26.docx"], order
 assert order[-1].endswith(".doc") or order[-2].endswith(".doc"), order
 
 # сайт отвечает 503, потом оживает -> бот повторяет запрос
@@ -245,8 +245,9 @@ assert [(l["n"], l["price"]) for l in p["lots"]] == [(1, None), (2, None)], p
 post = tb.format_new_post({"authority": "ՀՀ պաշտպանության նախարարություն", "title_ru": "մարտկոցներ", "code": "ՀՀ ՊՆ-ԲՄԱՊՁԲ-27-22/2",
                            "procedure": "Open", "deadline": "2026-12-14T10:00:00", "rid": 1, "ptype": "Supplies"},
                           dict(p, docs_needed=[]), cfg, {"count": 71, "low": 22, "avg": 4.0, "what": "закупок товаров"}, [])
-assert "Заказчик не раскрывает цену закупки. Лотов: 2:" in post and "None" not in post, post
-assert "в среднем 4.0 участника (🟡 конкуренция средняя), с 0–1 заявкой — 22" in post, post
+assert "Պատվիրատուն գինը չի հրապարակում։ Չափաբաժիններ՝ 2" in post and "None" not in post, post
+assert "միջինում 4.0 մասնակից (🟡 միջին մրցակցություն), 0–1 հայտով՝ 22" in post, post
+assert "драм" not in post and "Код" not in post, post
 assert post.startswith("🆕"), post
 
 # Минобороны не показывается: ни новые объявления, ни итоги; другие заказчики (в том числе МВД) — показываются
@@ -271,8 +272,8 @@ sent.clear(); tb.job_results(conm, tb.Armeps(ModBid()), cfg)
 assert not sent and conm.execute("SELECT reported FROM results WHERE rid=402").fetchone() == (1,)
 
 # оценка конкуренции
-assert tb.competition_label(1.4, 12) == "🟢 конкуренция низкая" and tb.competition_label(6.2, 30) == "🔴 конкуренция высокая"
-assert tb.competition_label(3.3, 27) == "🟡 конкуренция средняя" and tb.competition_label(0.5, 2) == "мало данных"
+assert tb.competition_label(1.4, 12) == "🟢 ցածր մրցակցություն" and tb.competition_label(6.2, 30) == "🔴 բարձր մրցակցություն"
+assert tb.competition_label(3.3, 27) == "🟡 միջին մրցակցություն" and tb.competition_label(0.5, 2) == "քիչ տվյալներ"
 
 # повтор — только если прошлая попытка сорвалась; шаблонные названия (много одинаковых) повтором не считаются
 assert tb.failed_attempts([("2026-10-15", 10, "EVALUATION"), ("2026-11-06", 6, "EVALUATION")]) == []
@@ -302,8 +303,8 @@ assert a.latest_cft_ids() == [101, 102, 103, 104] and not a.list_complete
 
 assert tb.is_special(cfg, NPP) and tb.is_special(cfg, "", "ՀԱԷԿ-ԳՀԱՊՁԲ-41/26")
 assert not tb.is_special(cfg, "Երևանի քաղաքապետարան", "ԵՔ-ԳՀԱՊՁԲ-26/48")
-assert tb.ptype_from_code("ՀԱԷԿ-ԳՀԾՁԲ-26/26") == "услуги" and tb.ptype_from_code("ՀԱԷԿ-ԳՀԱՇՁԲ-13/26") == "работы"
-assert tb.ptype_from_code("ՀԱԷԿ-ԲՄԱՊՁԲ-2/26") == "товары"
+assert tb.ptype_from_code("ՀԱԷԿ-ԳՀԾՁԲ-26/26") == "services" and tb.ptype_from_code("ՀԱԷԿ-ԳՀԱՇՁԲ-13/26") == "works"
+assert tb.ptype_from_code("ՀԱԷԿ-ԲՄԱՊՁԲ-2/26") == "goods"
 off = tb.load_settings({"ALWAYS_SHOW": "нет"})
 assert not tb.is_special(off, NPP, "ՀԱԷԿ-ԳՀԱՊՁԲ-41/26")
 
@@ -314,8 +315,10 @@ api = tb.Armeps(FakeSession())
 assert tb.cmd_run(con, api, cfg) is True
 print(f"первый запуск: постов {len(sent)}")
 assert len(sent) == 2, sent                       # 2 подходящие закупки товаров, итогов при первом запуске нет
-assert sent[0].startswith("🔁") and "Прошлые попытки" in sent[0], sent[0]   # окна Ноемберяна = повтор
-assert "3 из 4" in sent[1] and "Дороже лимита: 1" in sent[1], sent[1]
+assert sent[0].startswith("🔁") and "Այս գնման նախորդ փորձերը" in sent[0], sent[0]   # окна Ноемберяна = повтор
+assert "Չափաբաժիններ՝ 3" in sent[1] and "Եվս 1 չափաբաժին՝ ավելի մեծ գումարով" in sent[1], sent[1]
+assert "6 000 000" not in sent[1] and "7 144 000" not in sent[1], sent[1]       # лимит и дорогой лот в посте не видны
+assert "Բերդի համայնքապետարանի" in sent[1], sent[1]                            # название — армянское
 # услуги атомной станции попали в историю, обычные услуги — нет
 assert con.execute("SELECT n_bidders FROM results WHERE rid=97").fetchone() == (4,)
 assert con.execute("SELECT COUNT(*) FROM results WHERE rid=93").fetchone()[0] == 1   # записана, но не товар
@@ -332,7 +335,7 @@ BID.append({"id": "t5", "armepsId": 95, "authorityName": "Մեծամորի հա�
             "tenderSubmissionDeadline": ms(NOW - dt.timedelta(hours=1))})
 SUP["t5"] = []
 tb.cmd_run(con, api, cfg)
-assert len(sent) == n + 1 and "ЗАЯВОК НЕТ" in sent[-1] and "Закупка зеркал" in sent[-1], sent[-1]
+assert len(sent) == n + 1 and "ՀԱՅՏԵՐ ՉԵՆ ՆԵՐԿԱՅԱՑՎԵԼ" in sent[-1] and "հայելիներ" in sent[-1], sent[-1]
 
 # --- атомная станция: новое объявление (услуги, 25 млн) публикуется, закупка у одного лица — нет
 LIST75 = "".join(ROW.format(rid=r) for r in [106, 105, 101, 102, 103, 104])
@@ -341,8 +344,8 @@ tb.cmd_run(con, api, cfg)
 assert len(sent) == n + 1, sent[n:]
 npp = sent[-1]
 print(npp, "\n" + "-" * 60)
-assert npp.startswith("⚛️") and "УСЛУГИ" in npp and "25 000 000 драм" in npp and "ՀԱԷԿ-ԳՀԾՁԲ-28/26" in npp, npp
-assert "История заказчика: закупок — 1, в среднем 4.0" in npp, npp
+assert npp.startswith("⚛️") and "ԾԱՌԱՅՈՒԹՅՈՒՆՆԵՐ" in npp and "25 000 000 դրամ" in npp and "ՀԱԷԿ-ԳՀԾՁԲ-28/26" in npp, npp
+assert "Պատվիրատուի պատմությունը՝ գնումներ՝ 1, միջինում 4.0" in npp, npp
 
 # --- атомная станция: итог с одной заявкой по услугам тоже публикуется
 BID.append({"id": "t6", "armepsId": 96, "authorityName": NPP, "code": "ՀԱԷԿ-ԳՀԾՁԲ-26/26", "title": "աուդիտ",
@@ -353,7 +356,7 @@ n = len(sent)
 tb.cmd_run(con, api, cfg)
 assert len(sent) == n + 1, sent[n:]
 print(sent[-1], "\n" + "-" * 60)
-assert sent[-1].startswith("⚛️ Атомная станция, услуги") and "ОДНА ЗАЯВКА" in sent[-1] and "Աուդիտ ՍՊԸ" in sent[-1]
+assert sent[-1].startswith("⚛️ Ատոմային էլեկտրակայան, ծառայություններ") and "ՆԵՐԿԱՅԱՑՎԵԼ Է ՄԵԿ ՀԱՅՏ" in sent[-1] and "Աուդիտ ՍՊԸ" in sent[-1]
 n = len(sent); tb.cmd_run(con, api, cfg); assert len(sent) == n, "дубли!"
 
 # --- лимит первого запуска: из 8 подходящих публикуются 5, остальные запоминаются
@@ -458,5 +461,5 @@ with contextlib.redirect_stdout(buf):
     ok = tb.cmd_test(tb.Armeps(FakeSession()), cfg)
 print(buf.getvalue())
 assert ok and not sent
-assert "смета прочитана, лотов: 1" in buf.getvalue() and "АТОМНАЯ СТАНЦИЯ — УСЛУГИ" in buf.getvalue()
+assert "смета прочитана, лотов: 1" in buf.getvalue() and "ԱՏՈՄԱՅԻՆ ԷԼԵԿՏՐԱԿԱՅԱՆ — ԾԱՌԱՅՈՒԹՅՈՒՆՆԵՐ" in buf.getvalue()
 print("ALL OK")

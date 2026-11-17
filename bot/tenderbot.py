@@ -194,6 +194,11 @@ def money(n):
     return f"{n:,}".replace(",", " ") + " драм"
 
 
+def amd(n):
+    """Сумма для постов в канале (по-армянски)."""
+    return f"{n:,}".replace(",", " ") + " դրամ"
+
+
 def fmt_date(iso):
     try:
         return dt.datetime.fromisoformat(iso).strftime("%d.%m.%Y %H:%M")
@@ -205,38 +210,40 @@ def cft_link(rid):
     return f"{BASE}/epps/cft/prepareViewCfTWS.do?resourceId={rid}"
 
 
-PROCEDURE_RU = {
-    "request for quotations": "запрос котировок",
-    "open": "открытый конкурс",
-    "open procedure": "открытый конкурс",
-    "electronic auction": "электронный аукцион",
+# Тексты постов в канале — по-армянски
+PROCEDURE_HY = {
+    "request for quotations": "գնանշման հարցում",
+    "open": "բաց մրցույթ",
+    "open procedure": "բաց մրցույթ",
+    "electronic auction": "էլեկտրոնային աճուրդ",
 }
+PTYPE_HY = {"goods": "ապրանքներ", "services": "ծառայություններ", "works": "աշխատանքներ"}
 
 
-def procedure_ru(p):
-    return PROCEDURE_RU.get((p or "").strip().lower(), p or "")
+def procedure_hy(p):
+    return PROCEDURE_HY.get((p or "").strip().lower(), p or "")
 
 
-def ptype_ru(p):
+def ptype_key(p):
     p = (p or "").strip().lower()
     if p.startswith("suppl"):
-        return "товары"
+        return "goods"
     if p.startswith("serv"):
-        return "услуги"
+        return "services"
     if p.startswith("work"):
-        return "работы"
-    return p
+        return "works"
+    return ""
 
 
 def ptype_from_code(code):
     """Вид закупки по коду процедуры: …ԱՊՁԲ — товары, …ԾՁԲ — услуги, …ԱՇՁԲ — работы."""
     code = code or ""
     if "ԱՊՁԲ" in code:
-        return "товары"
+        return "goods"
     if "ԱՇՁԲ" in code:
-        return "работы"
+        return "works"
     if "ԾՁԲ" in code:
-        return "услуги"
+        return "services"
     return ""
 
 
@@ -427,7 +434,7 @@ def parse_doc_list(h):
 
 
 def choose_invitations(docs):
-    """Документы-приглашения по порядку предпочтения: русский, армянский, остальные."""
+    """Документы-приглашения по порядку предпочтения: армянский, русский, остальные (посты — по-армянски)."""
     skip = re.compile(r"angl|eng|notice|արձանագր|протокол|c4t_", re.I)
     cands = [d for d in docs if re.search(r"\.docx?$", d["name"], re.I) and not skip.search(d["name"])]
 
@@ -435,10 +442,10 @@ def choose_invitations(docs):
 
     def rank(d):
         n = d["name"].lower()
-        if has_cyrillic(n) or re.search(r"rus|ru\b", n):
-            lang = 0
-        elif re.search(r"[\u0530-\u058F]", n) or "hraver" in n or "apranq" in n:
+        if has_cyrillic(n) or re.search(r"rus|ռուս|ru\b", n):
             lang = 1
+        elif re.search(r"[\u0530-\u058F]", n) or "hraver" in n or "apranq" in n:
+            lang = 0
         else:
             lang = 2
         # сначала файлы, похожие на приглашение; прочие приложения (акты, техзадания) — в конце
@@ -536,17 +543,17 @@ def parse_invitation(tables, text):
 
 
 DOC_NAMES = [
-    (r"դիմում|հայտարարագ", "Заявление-декларация об участии"),
-    (r"նկարագ", "Описание предлагаемого товара"),
-    (r"գնային առաջարկ", "Ценовое предложение"),
-    (r"գինն? առանց ԱԱՀ", "Ценовое предложение: цена без НДС (приложение 2)"),
-    (r"գործակալության պայմանագ", "Агентский договор (только если участвуете через агента)"),
-    (r"համատեղ գործունեության", "Договор о совместной деятельности (только если участвуете вместе с другой фирмой)"),
-    (r"լիազոր", "Доверенность"),
-    (r"երաշխիք", "Гарантия"),
-    (r"հավաստագ|սերտիֆիկ", "Сертификат"),
-    (r"փորձ", "Подтверждение опыта"),
-    (r"ֆինանսական", "Финансовые документы"),
+    (r"դիմում|հայտարարագ", "Մասնակցության դիմում-հայտարարություն"),
+    (r"նկարագ", "Առաջարկվող ապրանքի նկարագիր"),
+    (r"գնային առաջարկ", "Գնային առաջարկ"),
+    (r"գինն? առանց ԱԱՀ", "Գնային առաջարկ՝ գինն առանց ԱԱՀ-ի (հավելված 2)"),
+    (r"գործակալության պայմանագ", "Գործակալության պայմանագիր (եթե մասնակցում եք գործակալի միջոցով)"),
+    (r"համատեղ գործունեության", "Համատեղ գործունեության պայմանագիր (եթե մասնակցում եք այլ ընկերության հետ)"),
+    (r"լիազոր", "Լիազորագիր"),
+    (r"երաշխիք", "Երաշխիք"),
+    (r"հավաստագ|սերտիֆիկ", "Հավաստագիր"),
+    (r"փորձ", "Փորձի հավաստում"),
+    (r"ֆինանսական", "Ֆինանսական փաստաթղթեր"),
 ]
 
 
@@ -561,7 +568,7 @@ def parse_c4t(xml_bytes):
         ru = next((r for pat, r in DOC_NAMES if re.search(pat, label, re.I)), None)
         m = re.fullmatch(r"Հավելված\s*N?\s*([\d.․]+)", label, re.I)
         if not ru and m:
-            ru = "Приложение " + m.group(1).replace("․", ".")
+            ru = "Հավելված " + m.group(1).replace("․", ".")
         item = ru or (label[:90] + ("…" if len(label) > 90 else ""))
         if item not in out:
             out.append(item)
@@ -606,7 +613,7 @@ def authority_stats(con, authority, exclude_rid=0, goods_only=True):
         return None
     n = [r[0] for r in rows]
     return {"count": len(n), "low": sum(1 for x in n if x <= 1), "avg": sum(n) / len(n),
-            "what": "закупок товаров" if goods_only else "закупок"}
+            "what": "ապրանքների գնումներ" if goods_only else "գնումներ"}
 
 
 def previous_attempts(con, authority, title_hy, rid):
@@ -615,7 +622,7 @@ def previous_attempts(con, authority, title_hy, rid):
         (norm_authority(authority), norm_title(title_hy), rid)).fetchall()
 
 
-STATE_RU = {"COMPLETED": "договор заключён", "CANCELLED": "отменена", "EVALUATION": "идёт оценка"}
+STATE_HY = {"COMPLETED": "պայմանագիրը կնքված է", "CANCELLED": "չեղարկված", "EVALUATION": "գնահատման փուլում"}
 
 
 # ---------------------------------------------------------------- messages
@@ -627,12 +634,12 @@ def esc(s):
 def competition_label(avg, count):
     """Оценка конкуренции у заказчика по среднему числу участников."""
     if count < 3:
-        return "мало данных"
+        return "քիչ տվյալներ"
     if avg < 2:
-        return "🟢 конкуренция низкая"
+        return "🟢 ցածր մրցակցություն"
     if avg <= 4:
-        return "🟡 конкуренция средняя"
-    return "🔴 конкуренция высокая"
+        return "🟡 միջին մրցակցություն"
+    return "🔴 բարձր մրցակցություն"
 
 
 def failed_attempts(prev):
@@ -646,14 +653,19 @@ def failed_attempts(prev):
 def history_lines(stats, prev):
     out = []
     if stats:
-        out.append(f"История заказчика: {stats.get('what', 'закупок товаров')} — {stats['count']}, в среднем "
-                   f"{stats['avg']:.1f} участника ({competition_label(stats['avg'], stats['count'])}), "
-                   f"с 0–1 заявкой — {stats['low']}")
+        out.append(f"Պատվիրատուի պատմությունը՝ {stats.get('what', 'ապրանքների գնումներ')}՝ {stats['count']}, "
+                   f"միջինում {stats['avg']:.1f} մասնակից ({competition_label(stats['avg'], stats['count'])}), "
+                   f"0–1 հայտով՝ {stats['low']}")
     if prev:
-        out.append("Прошлые попытки этой закупки:")
+        out.append("Այս գնման նախորդ փորձերը՝")
         for d, n, st in prev[-4:]:
-            out.append(f"• {fmt_date(d)[:10]} — заявок: {n}, {STATE_RU.get(st, st.lower())}")
+            out.append(f"• {fmt_date(d)[:10]} — հայտեր՝ {n}, {STATE_HY.get(st, st.lower())}")
     return out
+
+
+def post_title(c):
+    """Название закупки для поста: армянское, если есть."""
+    return c.get("title_hy") or c.get("title_ru") or ""
 
 
 def format_new_post(c, info, cfg, stats, prev, special=False):
@@ -662,72 +674,67 @@ def format_new_post(c, info, cfg, stats, prev, special=False):
     cheap = [l for l in priced if l["price"] <= limit]
 
     def price_of(l):
-        return money(l["price"]) if l["price"] is not None else "цена не указана"
+        return amd(l["price"]) if l["price"] is not None else "գինը նշված չէ"
     if special:
-        kind = ptype_ru(c.get("ptype")) or "закупка"
-        head = f"⚛️ <b>АТОМНАЯ СТАНЦИЯ — {kind.upper()}</b>" + (" · повторное объявление" if prev else "")
+        kind = PTYPE_HY.get(ptype_key(c.get("ptype")), "գնում")
+        head = f"⚛️ <b>ԱՏՈՄԱՅԻՆ ԷԼԵԿՏՐԱԿԱՅԱՆ — {kind.upper()}</b>" + (" · կրկնակի հայտարարություն" if prev else "")
     else:
-        head = "🔁 <b>ПОВТОРНОЕ ОБЪЯВЛЕНИЕ</b>" if prev else "🆕 <b>НОВАЯ ЗАКУПКА ТОВАРОВ</b>"
-    lines = [head, "", f"<b>{esc(c['authority'])}</b>", esc(c["title_ru"]),
-             f"Код: {esc(c['code'])} · {esc(procedure_ru(c['procedure']))}",
-             f"Приём заявок до: <b>{fmt_date(c['deadline'])}</b>", ""]
+        head = "🔁 <b>ԿՐԿՆԱԿԻ ՀԱՅՏԱՐԱՐՎԱԾ ԳՆՈՒՄ</b>" if prev else "🆕 <b>ԱՊՐԱՆՔՆԵՐԻ ՆՈՐ ԳՆՈՒՄ</b>"
+    lines = [head, "", f"<b>{esc(c['authority'])}</b>", esc(post_title(c)),
+             f"Ծածկագիր՝ {esc(c['code'])} · {esc(procedure_hy(c['procedure']))}",
+             f"Հայտերի ընդունման վերջնաժամկետ՝ <b>{fmt_date(c['deadline'])}</b>", ""]
     if info["lots"] and not priced:
         shown = sorted(info["lots"], key=lambda l: l["n"])
-        lines.append(f"Заказчик не раскрывает цену закупки. Лотов: {len(shown)}:")
+        lines.append(f"Պատվիրատուն գինը չի հրապարակում։ Չափաբաժիններ՝ {len(shown)}")
         for l in shown[:15]:
             lines.append(f"• {l['n']}. {esc(l['name'][:80])}")
         if len(shown) > 15:
-            lines.append(f"…и ещё {len(shown) - 15}")
-    elif info["lots"] and special:
-        shown = sorted(info["lots"], key=lambda l: l["n"])
-        lines.append(f"Лотов: {len(shown)}, из них до {money(limit)} — {len(cheap)}:")
+            lines.append(f"…և ևս {len(shown) - 15}")
+    elif info["lots"]:
+        # атомная станция — все лоты; остальные — только лоты в пределах лимита (сам лимит в посте не пишем)
+        shown = sorted(info["lots"] if special else cheap, key=lambda l: l["n"])
+        lines.append(f"Չափաբաժիններ՝ {len(shown)}")
         for l in shown[:15]:
             lines.append(f"• {l['n']}. {esc(l['name'][:80])} — {price_of(l)}")
         if len(shown) > 15:
-            lines.append(f"…и ещё {len(shown) - 15}")
-    elif info["lots"]:
-        lines.append(f"Лоты до {money(limit)} ({len(cheap)} из {len(info['lots'])}):")
-        for l in cheap[:15]:
-            lines.append(f"• {l['n']}. {esc(l['name'][:80])} — {money(l['price'])}")
-        if len(cheap) > 15:
-            lines.append(f"…и ещё {len(cheap) - 15}")
-        if len(cheap) < len(priced):
-            lines.append(f"Дороже лимита: {len(priced) - len(cheap)} лот(ов)")
-        if len(priced) < len(info["lots"]):
-            lines.append(f"Без указанной цены: {len(info['lots']) - len(priced)} лот(ов)")
+            lines.append(f"…և ևս {len(shown) - 15}")
+        if not special and len(cheap) < len(priced):
+            lines.append(f"Եվս {len(priced) - len(cheap)} չափաբաժին՝ ավելի մեծ գումարով")
+        if not special and len(priced) < len(info["lots"]):
+            lines.append(f"Եվս {len(info['lots']) - len(priced)} չափաբաժին՝ առանց նշված գնի")
     else:
-        lines.append("Смету не удалось прочитать автоматически — смотрите документы объявления.")
+        lines.append("Չափաբաժինների գները ավտոմատ կարդալ չհաջողվեց․ տե՛ս հայտարարության փաստաթղթերը։")
     if info["term"]:
-        lines.append(f"Срок поставки: {esc(info['term'][:150])}")
+        lines.append(f"Մատակարարման ժամկետ՝ {esc(info['term'][:150])}")
     if info["contract_guarantee"]:
-        lines.append(f"Обеспечение договора: {info['contract_guarantee']}%")
+        lines.append(f"Պայմանագրի ապահովում՝ {info['contract_guarantee']}%")
     if info["docs_needed"]:
-        lines += ["", "Документы для заявки:"] + [f"• {esc(d)}" for d in info["docs_needed"][:8]]
+        lines += ["", "Հայտի փաստաթղթեր՝"] + [f"• {esc(d)}" for d in info["docs_needed"][:8]]
     hist = history_lines(stats, prev)
     if hist:
         lines += [""] + [esc(x) for x in hist]
-    lines += ["", f'🔗 <a href="{cft_link(c["rid"])}">Объявление на armeps.am</a>']
+    lines += ["", f'🔗 <a href="{cft_link(c["rid"])}">Հայտարարությունը armeps.am-ում</a>']
     return "\n".join(lines)
 
 
 def format_result_post(r, title, stats, prev, cheapest, special=False):
     if r["n_bidders"] == 0:
-        head = "📭 <b>ЗАЯВОК НЕТ</b> — скорее всего, объявят повторно"
+        head = "📭 <b>ՀԱՅՏԵՐ ՉԵՆ ՆԵՐԿԱՅԱՑՎԵԼ</b> — մեծ հավանականությամբ կհայտարարվի կրկին"
     else:
-        head = "1️⃣ <b>ОДНА ЗАЯВКА</b>"
+        head = "1️⃣ <b>ՆԵՐԿԱՅԱՑՎԵԼ Է ՄԵԿ ՀԱՅՏ</b>"
     if special:
-        kind = ptype_from_code(r["code"])
-        head = "⚛️ Атомная станция" + (f", {kind}" if kind else "") + "\n" + head
+        kind = PTYPE_HY.get(ptype_from_code(r["code"]), "")
+        head = "⚛️ Ատոմային էլեկտրակայան" + (f", {kind}" if kind else "") + "\n" + head
     lines = [head, "", f"<b>{esc(r['authority_raw'])}</b>", esc(title),
-             f"Код: {esc(r['code'])}", f"Приём заявок закрыт: {fmt_date(r['deadline'])}"]
+             f"Ծածկագիր՝ {esc(r['code'])}", f"Հայտերի ընդունումն ավարտվել է՝ {fmt_date(r['deadline'])}"]
     if r["n_bidders"] == 1:
-        lines.append(f"Единственный участник: {esc(r['bidders'])}")
+        lines.append(f"Միակ մասնակից՝ {esc(r['bidders'])}")
     if cheapest:
-        lines.append(f"Самый дешёвый лот: {money(cheapest)}")
+        lines.append(f"Ամենաէժան չափաբաժին՝ {amd(cheapest)}")
     hist = history_lines(stats, prev)
     if hist:
         lines += [""] + [esc(x) for x in hist]
-    lines += ["", f'🔗 <a href="{cft_link(r["rid"])}">Объявление на armeps.am</a>']
+    lines += ["", f'🔗 <a href="{cft_link(r["rid"])}">Հայտարարությունը armeps.am-ում</a>']
     return "\n".join(lines)
 
 
@@ -821,8 +828,8 @@ def job_results(con, api, cfg):
         if not ((r["goods"] or special) and not r["single_source"] and r["n_bidders"] <= 1):
             con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
             continue
-        c = con.execute("SELECT title_ru, cpv, min_lot_price FROM cft WHERE rid=?", (r["rid"],)).fetchone()
-        title = c[0] if c and c[0] else pick_ru_title(r["title_ru"], r["title_en"], r["title"])
+        c = con.execute("SELECT title_hy, cpv, min_lot_price FROM cft WHERE rid=?", (r["rid"],)).fetchone()
+        title = c[0] if c and c[0] else (r["title"] or pick_ru_title(r["title_ru"], r["title_en"], r["title"]))
         cpv = (c[1] or "") if c else ""
         cheapest = c[2] if c else None
         if not special:
@@ -1124,6 +1131,47 @@ def cmd_test(api, cfg):
     return all(r.startswith("✅") for r in report)
 
 
+# ---------------------------------------------------------------- витрина канала
+
+def telegram_call(cfg, method, **data):
+    r = requests.post(f"https://api.telegram.org/bot{cfg['TELEGRAM_TOKEN']}/{method}", data=data, timeout=30)
+    try:
+        js = r.json()
+    except Exception:
+        js = {"ok": False, "description": r.text[:200]}
+    return js
+
+
+def cmd_showcase(cfg):
+    """Публикует витрину канала (bot/showcase_hy.txt), закрепляет её и ставит описание канала.
+    Контакт для заказа берётся из переменной CONTACT."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    contact = (os.environ.get("CONTACT") or "").strip()
+    if not contact:
+        sys.exit("Не задан контакт для заказов (CONTACT).")
+    text = open(os.path.join(here, "showcase_hy.txt"), encoding="utf-8").read().strip().replace("{contact}", esc(contact))
+    desc = open(os.path.join(here, "channel_description_hy.txt"), encoding="utf-8").read().strip()
+    report = []
+    sent = telegram_call(cfg, "sendMessage", chat_id=cfg["CHAT_ID"], text=text, parse_mode="HTML",
+                         disable_web_page_preview="true")
+    if not sent.get("ok"):
+        sys.exit(f"Витрина не отправлена: {sent.get('description')}")
+    mid = sent["result"]["message_id"]
+    report.append(f"✅ Витрина опубликована (сообщение {mid})")
+    pin = telegram_call(cfg, "pinChatMessage", chat_id=cfg["CHAT_ID"], message_id=mid, disable_notification="true")
+    report.append("✅ Витрина закреплена" if pin.get("ok") else
+                  f"❌ Закрепить не получилось: {pin.get('description')} — закрепите вручную")
+    d = telegram_call(cfg, "setChatDescription", chat_id=cfg["CHAT_ID"], description=desc[:255])
+    report.append("✅ Описание канала обновлено" if d.get("ok") else
+                  f"❌ Описание не обновлено: {d.get('description')} — вставьте вручную")
+    text_out = "## Витрина канала\n\n" + "\n\n".join(report)
+    print(text_out)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write(text_out + "\n")
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "run"
     cfg = load_settings()
@@ -1135,6 +1183,8 @@ def main(argv):
     missing = [n for n, k in (("TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN"), ("TELEGRAM_CHANNEL", "CHAT_ID")) if not cfg[k]]
     if missing:
         sys.exit("Не заполнено: " + ", ".join(missing) + " (Settings → Secrets and variables → Actions).")
+    if cmd == "showcase":
+        return cmd_showcase(cfg)
     if cmd == "run":
         con = db_connect()
         sys.exit(0 if cmd_run(con, api, cfg) else 1)
