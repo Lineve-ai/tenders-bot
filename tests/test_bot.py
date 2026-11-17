@@ -180,7 +180,14 @@ class FakeSession:
 sent = []
 tb.send_telegram = lambda cfg, text, session=None: sent.append(text)
 
-cfg = tb.load_settings({"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_CHANNEL": "tenders_am", "MAX_LOT_PRICE": ""})
+# атомная станция по умолчанию идёт по общим правилам
+assert tb.load_settings({})["ALWAYS_SHOW"] is None and not tb.is_special(tb.load_settings({}), NPP, "ՀԱԷԿ-ԳՀԾՁԲ-28/26")
+plain = tb.load_settings({"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_CHANNEL": "tenders_am"})
+c, info, mp, ok = tb.check_cft(tb.Armeps(FakeSession()), plain, 105)     # услуги станции — не публикуются
+assert ok is False, c
+# дальше в тестах особое правило для станции включено явно (оно остаётся как настройка)
+cfg = tb.load_settings({"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_CHANNEL": "tenders_am", "MAX_LOT_PRICE": "",
+                        "ALWAYS_SHOW": "ատոմային էլեկտրակայան|ՀԱԷԿ"})
 assert cfg["MAX_LOT_PRICE"] == 6000000 and cfg["EXCLUDE_CPV"] == ["09", "15", "33"] and cfg["CHAT_ID"] == "@tenders_am"
 
 # --- отдельные функции

@@ -52,8 +52,9 @@ SITE_DOWN_ALERT = 6          # после стольких запусков по
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
               "Chrome/130.0.0.0 Safari/537.36")
 # Заказчики, чьи закупки показываются все (товары, услуги, работы, любая цена).
-# Сравнивается с названием заказчика и кодом закупки. По умолчанию — атомная станция.
-DEFAULT_ALWAYS_SHOW = "ատոմային էլեկտրակայան|ՀԱԷԿ"
+# Сравнивается с названием заказчика и кодом закупки. По умолчанию выключено ("-"):
+# с 17.11.2026 атомная станция идёт по общим правилам. Включить: ALWAYS_SHOW="ատոմային էլեկտրակայան|ՀԱԷԿ".
+DEFAULT_ALWAYS_SHOW = "-"
 # Заказчики, чьи закупки не показывать совсем. По умолчанию — Минобороны (цены не раскрывает).
 # Сравнивается с названием заказчика и кодом закупки (коды Минобороны начинаются с «ՀՀ ՊՆ»).
 DEFAULT_EXCLUDE_AUTHORITY = "պաշտպանության նախարարություն|ՀՀ ?ՊՆ[- ]"
@@ -87,7 +88,7 @@ def load_settings(env=None):
     try:
         cfg["ALWAYS_SHOW"] = re.compile(cfg["ALWAYS_SHOW"], re.I) if cfg["ALWAYS_SHOW"] not in ("-", "no", "нет") else None
     except re.error:
-        cfg["ALWAYS_SHOW"] = re.compile(DEFAULT_ALWAYS_SHOW, re.I)
+        cfg["ALWAYS_SHOW"] = None
     try:
         ex = cfg["EXCLUDE_AUTHORITY"]
         cfg["EXCLUDE_AUTHORITY"] = re.compile(ex, re.I) if ex not in ("-", "no", "нет") else None
