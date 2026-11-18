@@ -464,6 +464,47 @@ assert con8.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 5
 tb.requeue_after_limit_raise(con8, tb.load_settings({"MAX_LOT_PRICE": "3000000"}))    # лимит снизили — только запоминаем
 assert con8.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 5 and tb.meta_get(con8, "price_limit") == "3000000"
 
+# --- обеспечение договора: в списке документов; до 25 млн — заявление о неустойке, дороже — гарантия
+assert tb.guarantee_doc({"contract_guarantee": 10}, [40000, 25_000_000]) == \
+    "Պայմանագրի ապահովում՝ տուժանքի մասին միակողմանի հայտարարություն (կամ ապահովում 10% չափով)"
+assert "բանկային երաշխիք" in tb.guarantee_doc({"contract_guarantee": 10}, [26_000_000])
+assert tb.guarantee_doc({"contract_guarantee": None}, [1000]) is None
+p_ = tb.format_new_post({"authority": "Ա", "title_hy": "գնում", "code": "X-ԳՀԱՊՁԲ-1", "procedure": "Request for Quotations",
+                         "deadline": "2026-12-01T10:00:00", "rid": 7, "ptype": "Supplies"},
+                        {"lots": [{"n": 1, "price": 40000, "name": "աման"}], "term": None, "contract_guarantee": 10,
+                         "docs_needed": ["Գնային առաջարկ"]}, cfg, None, [])
+assert "Պայմանագրի ապահովում՝ 10%" not in p_ and p_.count("• ") == 3 and p_.rstrip().count("տուժանքի") == 1, p_
+assert p_.index("Հայտի փաստաթղթեր՝") < p_.index("տուժանքի"), p_
+
+# --- еженедельная подборка: пятница после 18:00, один раз в неделю, только заказчики с историей
+dbd = tempfile.mktemp(suffix=".db"); cond = tb.db_connect(dbd)
+now = dt.datetime(2026, 11, 20, 18, 30)            # пятница
+def res(rid, auth, n):
+    cond.execute("INSERT INTO results(rid,code,authority,title,norm,goods,single_source,state,deadline,n_bidders,bidders,reported) "
+                 "VALUES(?,?,?,?,?,1,0,'COMPLETED','2026-10-01',?,'',1)", (rid, "C", tb.norm_authority(auth), "t", "t", n))
+for k, (auth, ns) in enumerate([("Ա համայնք", [0, 1, 1]), ("Բ համայնք", [3, 4, 5]), ("Գ համայնք", [1, 2, 2]),
+                                ("Դ համայնք", [2, 2, 3]), ("Ե համայնք", [1])]):
+    for j, n in enumerate(ns): res(1000 + k * 10 + j, auth, n)
+    tb.remember_cft(cond, 2000 + k, {"code": "C", "authority": auth, "title_hy": f"գնում {k}", "deadline": "2026-11-28T10:00:00"},
+                    50000 * (k + 1), 1)
+cond.execute("UPDATE cft SET seen_at=?", ((now - dt.timedelta(days=2)).isoformat(),)); cond.commit()
+d = tb.build_weekly_digest(cond, cfg, now)
+order = [x for x in ("Ա համայնք", "Գ համայնք", "Դ համայնք", "Բ համայնք") if x in d]
+assert d.startswith("📋") and "Ե համայնք" not in d and [d.index(x) for x in order] == sorted(d.index(x) for x in order), d
+assert "🟢 ցածր մրցակցություն" in d and "@eva_lineve" in d
+sent.clear()
+assert tb.maybe_weekly_digest(cond, cfg, now - dt.timedelta(days=1)) is False      # четверг — нет
+assert tb.maybe_weekly_digest(cond, cfg, now.replace(hour=12)) is False            # пятница до 18:00 — нет
+assert tb.maybe_weekly_digest(cond, cfg, now) is True and len(sent) == 1
+assert tb.maybe_weekly_digest(cond, cfg, now.replace(hour=20)) is False and len(sent) == 1   # второй раз за неделю — нет
+sent.clear()
+
+# --- чистка: удаляются русские посты и итоги/повторы/атомка; армянские посты и витрина остаются
+assert tb.should_delete_old_post("🆕 <b>НОВАЯ ЗАКУПКА ТОВАРОВ</b>\n...") and tb.should_delete_old_post("📭 ՀԱՅՏԵՐ ՉԵՆ\n…")
+assert tb.should_delete_old_post("⚛️ ԱՏՈՄԱՅԻՆ ԷԼԵԿՏՐԱԿԱՅԱՆ — ԱՊՐԱՆՔՆԵՐ") and tb.should_delete_old_post("🔁 ԿՐԿՆԱԿԻ")
+assert not tb.should_delete_old_post("🆕 ԱՊՐԱՆՔՆԵՐԻ ՆՈՐ ԳՆՈՒՄ\n• 1. Калька — 33 750 դրամ")
+assert not tb.should_delete_old_post("📢 ՊԵՏԱԿԱՆ ԳՆՈՒՄՆԵՐ ՀԱՅԱՍՏԱՆՈՒՄ") and not tb.should_delete_old_post("")
+
 # --- много новых итогов сразу (загрузка истории в несколько потоков)
 many = [dict(BID[2], id=f"m{i}", armepsId=1000 + i) for i in range(30)]
 for m in many: SUP[m["id"]] = [{"supplierName": "a"}] * (m["armepsId"] % 3)

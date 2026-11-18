@@ -4,22 +4,28 @@ name: Витрина канала
 #   publish       — опубликовать витрину (bot/showcase_hy.txt), закрепить, поставить описание канала
 #   edit          — исправить уже закреплённую витрину (номер сообщения) и описание канала
 #   find-channels — показать каналы, куда недавно добавили бота (нужно, чтобы узнать номер закрытого канала)
+#   cleanup       — удалить из открытого канала устаревшие посты (русские, 0–1 заявка, повторы, атомка)
+#   post          — опубликовать готовый пост из bot/posts/<post_file>
 on:
   workflow_dispatch:
     inputs:
       action:
         description: "Что сделать"
         type: choice
-        options: [publish, edit, find-channels]
+        options: [publish, edit, find-channels, cleanup, post]
         default: publish
       contact:
         description: "Контакт для заказов, например @username"
         required: false
         default: "@eva_lineve"
       message_id:
-        description: "Номер сообщения витрины (для edit)"
+        description: "Номер сообщения витрины (для edit; для cleanup — не трогать)"
         required: false
         default: "56"
+      post_file:
+        description: "Файл поста в bot/posts (для post), например explain_01.txt"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -27,12 +33,14 @@ permissions:
 jobs:
   showcase:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 30
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHANNEL: ${{ vars.TELEGRAM_CHANNEL || '@tenders_am' }}
       CONTACT: ${{ inputs.contact }}
       MESSAGE_ID: ${{ inputs.message_id }}
+      KEEP_IDS: ${{ inputs.message_id }}
+      POST_FILE: ${{ inputs.post_file }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -48,3 +56,9 @@ jobs:
       - name: Найти каналы бота
         if: ${{ inputs.action == 'find-channels' }}
         run: python bot/tenderbot.py find-channels
+      - name: Почистить старые посты
+        if: ${{ inputs.action == 'cleanup' }}
+        run: python bot/tenderbot.py cleanup
+      - name: Опубликовать пост
+        if: ${{ inputs.action == 'post' }}
+        run: python bot/tenderbot.py post

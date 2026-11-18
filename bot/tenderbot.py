@@ -48,6 +48,7 @@ OPEN_FILTER = {
 FIRST_RUN_POSTS = 5          # при самом первом запуске опубликовать столько, остальное запомнить
 MAX_POSTS_PER_RUN = 20       # не больше стольких постов за один запуск
 RETRY_PAUSES = (5, 20)       # паузы между повторами запроса, секунды
+PENALTY_FORM_LIMIT = 25_000_000   # до этой цены договора обеспечение можно дать заявлением о неустойке (решение 526-Ն)
 SITE_DOWN_ALERT = 6          # после стольких запусков подряд со сбоем сайта запуск помечается неудачным
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
               "Chrome/130.0.0.0 Safari/537.36")
@@ -687,6 +688,8 @@ def format_new_post(c, info, cfg, stats, prev, special=False):
     priced = [l for l in info["lots"] if l["price"] is not None]
     cheap = [l for l in priced if l["price"] <= limit]
 
+    shown = []
+
     def price_of(l):
         return amd(l["price"]) if l["price"] is not None else "գինը նշված չէ"
     if special:
@@ -720,15 +723,29 @@ def format_new_post(c, info, cfg, stats, prev, special=False):
         lines.append("Չափաբաժինների գները ավտոմատ կարդալ չհաջողվեց․ տե՛ս հայտարարության փաստաթղթերը։")
     if info["term"]:
         lines.append(f"Մատակարարման ժամկետ՝ {esc(info['term'][:150])}")
-    if info["contract_guarantee"]:
-        lines.append(f"Պայմանագրի ապահովում՝ {info['contract_guarantee']}%")
-    if info["docs_needed"]:
-        lines += ["", "Հայտի փաստաթղթեր՝"] + [f"• {esc(d)}" for d in info["docs_needed"][:8]]
+    docs = [esc(d) for d in info["docs_needed"][:8]]
+    g = guarantee_doc(info, [l["price"] for l in (shown if info["lots"] and priced else [])])
+    if g:
+        docs.append(g)
+    if docs:
+        lines += ["", "Հայտի փաստաթղթեր՝"] + [f"• {d}" for d in docs]
     hist = history_lines(stats, prev)
     if hist:
         lines += [""] + [esc(x) for x in hist]
     lines += ["", f'🔗 <a href="{cft_link(c["rid"])}">Հայտարարությունը armeps.am-ում</a>']
     return "\n".join(lines)
+
+
+def guarantee_doc(info, prices):
+    """Обеспечение договора — строкой в списке документов. До 25 млн драм — заявление о неустойке
+    (без замораживания денег), дороже — банковская гарантия или деньги."""
+    pct = info.get("contract_guarantee")
+    if not pct:
+        return None
+    priced = [p for p in prices if p is not None]
+    if not priced or max(priced) <= PENALTY_FORM_LIMIT:
+        return f"Պայմանագրի ապահովում՝ տուժանքի մասին միակողմանի հայտարարություն (կամ ապահովում {pct}% չափով)"
+    return f"Պայմանագրի ապահովում՝ բանկային երաշխիք կամ կանխիկ գումար ({pct}% չափով)"
 
 
 def format_result_post(r, title, stats, prev, cheapest, special=False):
@@ -987,6 +1004,11 @@ def cmd_run(con, api, cfg):
             else:
                 bug = True
                 log("ОШИБКА в", name, repr(e))
+    try:
+        maybe_weekly_digest(con, cfg)
+    except Exception as e:
+        bug = True
+        log("ОШИБКА в подборке", repr(e))
     # Сбой сайта — не ошибка бота: запуск считается успешным, чтобы GitHub не слал письма о каждом сбое.
     # Но если сайт не отвечает много запусков подряд, запуск помечается неудачным, чтобы это заметили.
     streak = int(meta_get(con, "site_down_streak") or 0) + 1 if site_down else 0
@@ -995,6 +1017,55 @@ def cmd_run(con, api, cfg):
         log(f"Сайт закупок не отвечает уже {streak} запусков подряд")
         return False
     return not bug
+
+
+DIGEST_WEEKDAY, DIGEST_HOUR = 4, 18      # пятница, после 18:00 по Еревану
+
+
+def build_weekly_digest(con, cfg, now=None, top=5):
+    """Подборка недели: открытые закупки, опубликованные за 7 дней, у заказчиков с наименьшим средним
+    числом участников (нужно не меньше 3 закупок в истории заказчика)."""
+    now = now or dt.datetime.now()
+    rows = con.execute("SELECT rid, authority, title_hy, title_ru, deadline, min_lot_price FROM cft "
+                       "WHERE posted=1 AND deadline>? AND seen_at>=?",
+                       (now.isoformat(), (now - dt.timedelta(days=7)).isoformat())).fetchall()
+    items = []
+    for rid, authority, t_hy, t_ru, deadline, price in rows:
+        st = authority_stats(con, authority)
+        if st and st["count"] >= 3:
+            items.append((st["avg"], -st["low"], rid, authority, t_hy or t_ru or "", deadline, price, st))
+    items.sort(key=lambda x: (x[0], x[1], x[5] or ""))
+    items = items[:top]
+    if len(items) < 3:
+        return None
+    lines = ["📋 <b>ՇԱԲԱԹՎԱ ԸՆՏՐԱՆԻ</b>", "",
+             f"Այս շաբաթվա {len(items)} գնումները, որտեղ պատվիրատուի մոտ սովորաբար ամենաքիչ մասնակիցներն են լինում՝", ""]
+    for i, (avg, _, rid, authority, title, deadline, price, st) in enumerate(items, 1):
+        t = title if len(title) <= 110 else title[:107] + "…"
+        lines.append(f"{i}. <b>{esc(authority)}</b>")
+        lines.append(esc(t))
+        extra = f" · ամենաէժան չափաբաժին՝ {amd(price)}" if price else ""
+        lines.append(f"Միջինում {avg:.1f} մասնակից ({competition_label(avg, st['count'])}) · "
+                     f"վերջնաժամկետ՝ {fmt_date(deadline)[:10]}{extra}")
+        lines.append(f'🔗 <a href="{cft_link(rid)}">Հայտարարությունը</a>')
+        lines.append("")
+    lines.append("Օգնություն փաստաթղթերի և գնման ընտրության հարցում՝ @eva_lineve")
+    return "\n".join(lines)
+
+
+def maybe_weekly_digest(con, cfg, now=None):
+    now = now or dt.datetime.now()
+    week = f"{now.isocalendar()[0]}-W{now.isocalendar()[1]}"
+    if now.weekday() != DIGEST_WEEKDAY or now.hour < DIGEST_HOUR or meta_get(con, "digest_week") == week:
+        return False
+    text = build_weekly_digest(con, cfg, now)
+    meta_set(con, "digest_week", week)
+    if not text:
+        log("Подборка недели: мало подходящих закупок, не публикую")
+        return False
+    send_telegram(cfg, text)
+    log("Подборка недели опубликована")
+    return True
 
 
 def requeue_after_limit_raise(con, cfg):
@@ -1224,6 +1295,70 @@ def cmd_showcase_edit(cfg):
         sys.exit(1)
 
 
+OLD_HEADERS = ("📭", "1️⃣", "🔁", "⚛️")
+
+
+def should_delete_old_post(text):
+    """Пост в открытом канале, который больше не соответствует правилам: русский (до перехода на армянский)
+    или итог с 0–1 заявкой / повтор / атомная станция (теперь только в закрытом канале или не выделяется)."""
+    first = (text or "").strip().split("\n", 1)[0]
+    if not first:
+        return False
+    return has_cyrillic(first) or first.startswith(OLD_HEADERS)
+
+
+def cmd_cleanup(cfg):
+    """Проверяет посты открытого канала с номерами 1..MAX_ID: пересылает каждый в закрытый канал, чтобы
+    прочитать текст, сразу удаляет пересланную копию и удаляет из открытого канала устаревшие посты.
+    Telegram разрешает удалять только посты моложе 48 часов — остальные попадают в отчёт."""
+    if not cfg["PRIVATE_CHAT"]:
+        sys.exit("Нужен закрытый канал: через него бот читает старые посты.")
+    keep = {int(x) for x in (os.environ.get("KEEP_IDS") or "").replace(",", " ").split() if x.isdigit()}
+    max_id = int(os.environ.get("MAX_ID") or 200)
+    deleted, failed, kept, checked = [], [], 0, 0
+    for mid in range(1, max_id + 1):
+        if mid in keep:
+            continue
+        fw = telegram_call(cfg, "forwardMessage", chat_id=cfg["PRIVATE_CHAT"], from_chat_id=cfg["CHAT_ID"],
+                           message_id=mid, disable_notification="true")
+        if not fw.get("ok"):
+            if "retry after" in str(fw.get("description", "")).lower():
+                time.sleep(int((fw.get("parameters") or {}).get("retry_after", 30)) + 1)
+                fw = telegram_call(cfg, "forwardMessage", chat_id=cfg["PRIVATE_CHAT"], from_chat_id=cfg["CHAT_ID"],
+                                   message_id=mid, disable_notification="true")
+            if not fw.get("ok"):
+                continue                # такого сообщения нет или это служебное сообщение
+        checked += 1
+        text = fw["result"].get("text") or fw["result"].get("caption") or ""
+        telegram_call(cfg, "deleteMessage", chat_id=cfg["PRIVATE_CHAT"], message_id=fw["result"]["message_id"])
+        if should_delete_old_post(text):
+            d = telegram_call(cfg, "deleteMessage", chat_id=cfg["CHAT_ID"], message_id=mid)
+            (deleted if d.get("ok") else failed).append(mid)
+        else:
+            kept += 1
+        time.sleep(3)
+    report = [f"Проверено постов: {checked}, оставлено: {kept}",
+              f"✅ Удалено: {len(deleted)}" + (f" (№ {', '.join(map(str, deleted))})" if deleted else "")]
+    if failed:
+        report.append(f"❌ Не удалось удалить (старше 48 часов): {len(failed)} — № {', '.join(map(str, failed))}")
+    _summary("Чистка старых постов", report)
+
+
+def cmd_post(cfg):
+    """Публикует готовый пост из bot/posts/<POST_FILE> в открытый канал."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    name = (os.environ.get("POST_FILE") or "").strip()
+    if not re.fullmatch(r"[\w.-]+\.txt", name):
+        sys.exit("Укажите имя файла поста, например explain_01.txt")
+    text = open(os.path.join(here, "posts", name), encoding="utf-8").read().strip()
+    r = telegram_call(cfg, "sendMessage", chat_id=cfg["CHAT_ID"], text=text, parse_mode="HTML",
+                      disable_web_page_preview="true")
+    _summary("Публикация поста", [f"✅ Опубликован {name} (сообщение {r['result']['message_id']})" if r.get("ok")
+                                  else f"❌ Не опубликован: {r.get('description')}"])
+    if not r.get("ok"):
+        sys.exit(1)
+
+
 def cmd_find_channels(cfg):
     """Показывает каналы, куда бота недавно добавили или где недавно писали (Telegram хранит это 24 часа)."""
     hook = telegram_call(cfg, "getWebhookInfo")
@@ -1259,6 +1394,10 @@ def main(argv):
         return cmd_showcase_edit(cfg)
     if cmd == "find-channels":
         return cmd_find_channels(cfg)
+    if cmd == "cleanup":
+        return cmd_cleanup(cfg)
+    if cmd == "post":
+        return cmd_post(cfg)
     if cmd == "run":
         con = db_connect()
         sys.exit(0 if cmd_run(con, api, cfg) else 1)
