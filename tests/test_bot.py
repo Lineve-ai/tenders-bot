@@ -372,7 +372,8 @@ assert private[-1].startswith("⚛️ Ատոմային էլեկտրակայան,
 n, pn = len(sent), len(private); tb.cmd_run(con, api, cfg); assert len(sent) == n and len(private) == pn, "дубли!"
 
 # --- без закрытого канала итоги с 0–1 заявкой никуда не отправляются, пометки 🔁 нет нигде
-nopriv = tb.load_settings({"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_CHANNEL": "tenders_am"})
+assert tb.load_settings({})["PRIVATE_CHAT"] == open("bot/private_channel.txt").read().strip()   # номер из файла
+nopriv = tb.load_settings({"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_CHANNEL": "tenders_am", "PRIVATE_CHANNEL": "-"})
 assert nopriv["PRIVATE_CHAT"] == ""
 dbp = tempfile.mktemp(suffix=".db"); conp = tb.db_connect(dbp)
 tb.store_results(conp, tb.Armeps(FakeSession()), BID[:1]); tb.meta_set(conp, "open_list", "1"); tb.meta_set(conp, "backlog_1", "1")

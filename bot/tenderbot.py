@@ -101,6 +101,8 @@ def load_settings(env=None):
 def private_chat(env):
     """Закрытый канал: переменная PRIVATE_CHANNEL или файл bot/private_channel.txt (номер канала вида -100…)."""
     v = (env.get("PRIVATE_CHANNEL") or "").strip()
+    if v in ("-", "no", "нет"):        # явно выключено
+        return ""
     if not v:
         f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "private_channel.txt")
         if os.path.exists(f):
