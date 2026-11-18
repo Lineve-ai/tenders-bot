@@ -79,6 +79,7 @@ def load_settings(env=None):
         "ALWAYS_SHOW": get("ALWAYS_SHOW", DEFAULT_ALWAYS_SHOW),
         "EXCLUDE_AUTHORITY": get("EXCLUDE_AUTHORITY", DEFAULT_EXCLUDE_AUTHORITY),
     }
+    cfg["PRIVATE_CHAT"] = private_chat(env)
     if cfg["CHAT_ID"] and not cfg["CHAT_ID"].startswith(("@", "-")) and not cfg["CHAT_ID"].isdigit():
         cfg["CHAT_ID"] = "@" + cfg["CHAT_ID"].replace("https://t.me/", "").replace("t.me/", "")
     cfg["MAX_LOT_PRICE"] = int(re.sub(r"\D", "", cfg["MAX_LOT_PRICE"]) or 6000000)
@@ -95,6 +96,16 @@ def load_settings(env=None):
     except re.error:
         cfg["EXCLUDE_AUTHORITY"] = re.compile(DEFAULT_EXCLUDE_AUTHORITY, re.I)
     return cfg
+
+
+def private_chat(env):
+    """Закрытый канал: переменная PRIVATE_CHANNEL или файл bot/private_channel.txt (номер канала вида -100…)."""
+    v = (env.get("PRIVATE_CHANNEL") or "").strip()
+    if not v:
+        f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "private_channel.txt")
+        if os.path.exists(f):
+            v = open(f, encoding="utf-8").read().strip()
+    return v
 
 
 def is_excluded(cfg, authority, code=""):
@@ -741,11 +752,11 @@ def format_result_post(r, title, stats, prev, cheapest, special=False):
 
 # ---------------------------------------------------------------- Telegram
 
-def send_telegram(cfg, text, session=None):
+def send_telegram(cfg, text, session=None, chat=None):
     s = session or requests
     for attempt in (1, 2, 3):
         r = s.post(f"https://api.telegram.org/bot{cfg['TELEGRAM_TOKEN']}/sendMessage",
-                   data={"chat_id": cfg["CHAT_ID"], "text": text[:4000], "parse_mode": "HTML",
+                   data={"chat_id": chat or cfg["CHAT_ID"], "text": text[:4000], "parse_mode": "HTML",
                          "disable_web_page_preview": "true"}, timeout=30)
         if r.status_code == 429 and attempt < 3:        # Telegram просит подождать (слишком много сообщений подряд)
             try:
@@ -841,9 +852,12 @@ def job_results(con, api, cfg):
             if cheapest and cheapest > cfg["MAX_LOT_PRICE"]:
                 con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
                 continue
+        if not cfg["PRIVATE_CHAT"]:     # итоги с 0–1 заявкой идут только в закрытый канал
+            con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
+            continue
         stats = authority_stats(con, r["authority_raw"], r["rid"], goods_only=not special)
         prev = failed_attempts(previous_attempts(con, r["authority_raw"], r["title"], r["rid"]))
-        send_telegram(cfg, format_result_post(r, title, stats, prev, cheapest, special))
+        send_telegram(cfg, format_result_post(r, title, stats, prev, cheapest, special), chat=cfg["PRIVATE_CHAT"])
         con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
         con.commit()
         sent += 1
@@ -917,7 +931,10 @@ def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
             special = c.get("special", False)
             stats = authority_stats(con, c["authority"], goods_only=not special)
             prev = failed_attempts(previous_attempts(con, c["authority"], c["title_hy"], rid))
-            send_telegram(cfg, format_new_post(c, info, cfg, stats, prev, special))
+            # в открытом канале — обычный пост; пометка 🔁 и прошлые попытки — только в закрытом
+            send_telegram(cfg, format_new_post(c, info, cfg, stats, [], special))
+            if prev and cfg["PRIVATE_CHAT"]:
+                send_telegram(cfg, format_new_post(c, info, cfg, stats, prev, special), chat=cfg["PRIVATE_CHAT"])
             posted, sent = 1, sent + 1
         remember_cft(con, rid, c, min_price, posted)
     if complete and not meta_get(con, "open_list"):
@@ -1033,6 +1050,10 @@ def cmd_test(api, cfg):
 
     if cfg["TELEGRAM_TOKEN"]:
         step("Telegram", lambda: telegram_check(cfg))
+        if cfg["PRIVATE_CHAT"]:
+            step("Закрытый канал", lambda: telegram_check(dict(cfg, CHAT_ID=cfg["PRIVATE_CHAT"])))
+        else:
+            report.append("ℹ️ Закрытый канал не задан: итоги с 0–1 заявкой и пометка 🔁 никуда не отправляются")
     else:
         report.append("❌ Telegram: не найден секрет TELEGRAM_BOT_TOKEN (Settings → Secrets and variables → Actions)")
     def bids_section():
@@ -1129,7 +1150,7 @@ def cmd_test(api, cfg):
     if summary:
         with open(summary, "a", encoding="utf-8") as f:
             f.write(text + "\n")
-    return all(r.startswith("✅") for r in report)
+    return all(r.startswith(("✅", "ℹ️")) for r in report)
 
 
 # ---------------------------------------------------------------- витрина канала
@@ -1143,15 +1164,29 @@ def telegram_call(cfg, method, **data):
     return js
 
 
-def cmd_showcase(cfg):
-    """Публикует витрину канала (bot/showcase_hy.txt), закрепляет её и ставит описание канала.
-    Контакт для заказа берётся из переменной CONTACT."""
+def _summary(title, report):
+    text_out = f"## {title}\n\n" + "\n\n".join(report)
+    print(text_out)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write(text_out + "\n")
+
+
+def showcase_texts():
     here = os.path.dirname(os.path.abspath(__file__))
     contact = (os.environ.get("CONTACT") or "").strip()
     if not contact:
         sys.exit("Не задан контакт для заказов (CONTACT).")
     text = open(os.path.join(here, "showcase_hy.txt"), encoding="utf-8").read().strip().replace("{contact}", esc(contact))
     desc = open(os.path.join(here, "channel_description_hy.txt"), encoding="utf-8").read().strip()
+    return text, desc
+
+
+def cmd_showcase(cfg):
+    """Публикует витрину канала (bot/showcase_hy.txt), закрепляет её и ставит описание канала.
+    Контакт для заказа берётся из переменной CONTACT."""
+    text, desc = showcase_texts()
     report = []
     sent = telegram_call(cfg, "sendMessage", chat_id=cfg["CHAT_ID"], text=text, parse_mode="HTML",
                          disable_web_page_preview="true")
@@ -1165,12 +1200,44 @@ def cmd_showcase(cfg):
     d = telegram_call(cfg, "setChatDescription", chat_id=cfg["CHAT_ID"], description=desc[:255])
     report.append("✅ Описание канала обновлено" if d.get("ok") else
                   f"❌ Описание не обновлено: {d.get('description')} — вставьте вручную")
-    text_out = "## Витрина канала\n\n" + "\n\n".join(report)
-    print(text_out)
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        with open(summary, "a", encoding="utf-8") as f:
-            f.write(text_out + "\n")
+    _summary("Витрина канала", report)
+
+
+def cmd_showcase_edit(cfg):
+    """Меняет текст уже закреплённой витрины (номер сообщения — MESSAGE_ID) и описание канала."""
+    text, desc = showcase_texts()
+    mid = (os.environ.get("MESSAGE_ID") or "").strip()
+    if not mid.isdigit():
+        sys.exit("Не задан номер сообщения витрины (MESSAGE_ID).")
+    report = []
+    e = telegram_call(cfg, "editMessageText", chat_id=cfg["CHAT_ID"], message_id=mid, text=text, parse_mode="HTML",
+                      disable_web_page_preview="true")
+    report.append(f"✅ Витрина (сообщение {mid}) исправлена" if e.get("ok") else
+                  f"❌ Витрина не исправлена: {e.get('description')}")
+    d = telegram_call(cfg, "setChatDescription", chat_id=cfg["CHAT_ID"], description=desc[:255])
+    report.append("✅ Описание канала обновлено" if d.get("ok") else
+                  f"❌ Описание не обновлено: {d.get('description')}")
+    _summary("Правка витрины", report)
+    if not e.get("ok"):
+        sys.exit(1)
+
+
+def cmd_find_channels(cfg):
+    """Показывает каналы, куда бота недавно добавили или где недавно писали (Telegram хранит это 24 часа)."""
+    hook = telegram_call(cfg, "getWebhookInfo")
+    if (hook.get("result") or {}).get("url"):
+        sys.exit("У бота настроен webhook — поиск каналов через getUpdates невозможен.")
+    up = telegram_call(cfg, "getUpdates", allowed_updates='["my_chat_member","channel_post"]')
+    found = {}
+    for u in up.get("result") or []:
+        for key in ("my_chat_member", "channel_post"):
+            chat = (u.get(key) or {}).get("chat") or {}
+            if chat.get("type") == "channel":
+                status = ((u.get(key) or {}).get("new_chat_member") or {}).get("status", "")
+                found[chat["id"]] = (chat.get("title", ""), chat.get("username", ""), status or found.get(chat["id"], ("", "", ""))[2])
+    report = [f"Канал: {t} | id: {cid} | " + (f"@{un}" if un else "закрытый") + (f" | бот: {st}" if st else "")
+              for cid, (t, un, st) in found.items()] or ["Каналов не найдено: добавьте бота в канал и напишите там любое сообщение"]
+    _summary("Каналы бота", report)
 
 
 def main(argv):
@@ -1186,6 +1253,10 @@ def main(argv):
         sys.exit("Не заполнено: " + ", ".join(missing) + " (Settings → Secrets and variables → Actions).")
     if cmd == "showcase":
         return cmd_showcase(cfg)
+    if cmd == "showcase-edit":
+        return cmd_showcase_edit(cfg)
+    if cmd == "find-channels":
+        return cmd_find_channels(cfg)
     if cmd == "run":
         con = db_connect()
         sys.exit(0 if cmd_run(con, api, cfg) else 1)

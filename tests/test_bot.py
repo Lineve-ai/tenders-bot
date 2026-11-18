@@ -177,8 +177,8 @@ class FakeSession:
         raise AssertionError(url)
 
 
-sent = []
-tb.send_telegram = lambda cfg, text, session=None: sent.append(text)
+sent, private = [], []          # посты в открытый канал и в закрытый
+tb.send_telegram = lambda cfg, text, session=None, chat=None: (private if chat else sent).append(text)
 
 # атомная станция по умолчанию идёт по общим правилам
 assert tb.load_settings({})["ALWAYS_SHOW"] is None and not tb.is_special(tb.load_settings({}), NPP, "ՀԱԷԿ-ԳՀԾՁԲ-28/26")
@@ -187,7 +187,8 @@ c, info, mp, ok = tb.check_cft(tb.Armeps(FakeSession()), plain, 105)     # ус�
 assert ok is False, c
 # дальше в тестах особое правило для станции включено явно (оно остаётся как настройка)
 cfg = tb.load_settings({"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_CHANNEL": "tenders_am", "MAX_LOT_PRICE": "",
-                        "ALWAYS_SHOW": "ատոմային էլեկտրակայան|ՀԱԷԿ"})
+                        "ALWAYS_SHOW": "ատոմային էլեկտրակայան|ՀԱԷԿ", "PRIVATE_CHANNEL": "-1009999"})
+assert cfg["PRIVATE_CHAT"] == "-1009999"
 assert cfg["MAX_LOT_PRICE"] == 6000000 and cfg["EXCLUDE_CPV"] == ["09", "15", "33"] and cfg["CHAT_ID"] == "@tenders_am"
 
 # --- отдельные функции
@@ -322,7 +323,9 @@ api = tb.Armeps(FakeSession())
 assert tb.cmd_run(con, api, cfg) is True
 print(f"первый запуск: постов {len(sent)}")
 assert len(sent) == 2, sent                       # 2 подходящие закупки товаров, итогов при первом запуске нет
-assert sent[0].startswith("🔁") and "Այս գնման նախորդ փորձերը" in sent[0], sent[0]   # окна Ноемберяна = повтор
+# окна Ноемберяна = повтор: в открытом канале обычный пост, в закрытом — с пометкой 🔁 и прошлыми попытками
+assert sent[0].startswith("🆕") and "նախորդ փորձերը" not in sent[0], sent[0]
+assert len(private) == 1 and private[0].startswith("🔁") and "Այս գնման նախորդ փորձերը" in private[0], private
 assert "Չափաբաժիններ՝ 3" in sent[1] and "Եվս 1 չափաբաժին՝ ավելի մեծ գումարով" in sent[1], sent[1]
 assert "6 000 000" not in sent[1] and "7 144 000" not in sent[1], sent[1]       # лимит и дорогой лот в посте не видны
 assert "Բերդի համայնքապետարանի" in sent[1], sent[1]                            # название — армянское
@@ -336,13 +339,15 @@ n = len(sent)
 tb.cmd_run(con, api, cfg)
 assert len(sent) == n, "дубли!"
 
-# --- появился свежий итог без заявок -> отдельный пост
+# --- появился свежий итог без заявок -> пост только в закрытый канал
 BID.append({"id": "t5", "armepsId": 95, "authorityName": "Մեծամորի համայնքապետարան", "code": "Z-ԳՀԱՊՁԲ-26/5", "title": "հայելիներ",
             "titleRu": "Закупка зеркал", "titleEn": "", "state": "EVALUATION", "procedureType": RFQ,
             "tenderSubmissionDeadline": ms(NOW - dt.timedelta(hours=1))})
 SUP["t5"] = []
+pn = len(private)
 tb.cmd_run(con, api, cfg)
-assert len(sent) == n + 1 and "ՀԱՅՏԵՐ ՉԵՆ ՆԵՐԿԱՅԱՑՎԵԼ" in sent[-1] and "հայելիներ" in sent[-1], sent[-1]
+assert len(sent) == n, sent[n:]
+assert len(private) == pn + 1 and "ՀԱՅՏԵՐ ՉԵՆ ՆԵՐԿԱՅԱՑՎԵԼ" in private[-1] and "հայելիներ" in private[-1], private[-1]
 
 # --- атомная станция: новое объявление (услуги, 25 млн) публикуется, закупка у одного лица — нет
 LIST75 = "".join(ROW.format(rid=r) for r in [106, 105, 101, 102, 103, 104])
@@ -359,12 +364,27 @@ BID.append({"id": "t6", "armepsId": 96, "authorityName": NPP, "code": "ՀԱԷԿ-
             "titleRu": "Услуга независимого аудита", "titleEn": "", "state": "EVALUATION", "procedureType": RFQ,
             "tenderSubmissionDeadline": ms(NOW - dt.timedelta(hours=2))})
 SUP["t6"] = [{"supplierName": "Աուդիտ ՍՊԸ"}]
-n = len(sent)
+n, pn = len(sent), len(private)
 tb.cmd_run(con, api, cfg)
-assert len(sent) == n + 1, sent[n:]
-print(sent[-1], "\n" + "-" * 60)
-assert sent[-1].startswith("⚛️ Ատոմային էլեկտրակայան, ծառայություններ") and "ՆԵՐԿԱՅԱՑՎԵԼ Է ՄԵԿ ՀԱՅՏ" in sent[-1] and "Աուդիտ ՍՊԸ" in sent[-1]
-n = len(sent); tb.cmd_run(con, api, cfg); assert len(sent) == n, "дубли!"
+assert len(sent) == n and len(private) == pn + 1, private[pn:]
+print(private[-1], "\n" + "-" * 60)
+assert private[-1].startswith("⚛️ Ատոմային էլեկտրակայան, ծառայություններ") and "ՆԵՐԿԱՅԱՑՎԵԼ Է ՄԵԿ ՀԱՅՏ" in private[-1] and "Աուդիտ ՍՊԸ" in private[-1]
+n, pn = len(sent), len(private); tb.cmd_run(con, api, cfg); assert len(sent) == n and len(private) == pn, "дубли!"
+
+# --- без закрытого канала итоги с 0–1 заявкой никуда не отправляются, пометки 🔁 нет нигде
+nopriv = tb.load_settings({"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_CHANNEL": "tenders_am"})
+assert nopriv["PRIVATE_CHAT"] == ""
+dbp = tempfile.mktemp(suffix=".db"); conp = tb.db_connect(dbp)
+tb.store_results(conp, tb.Armeps(FakeSession()), BID[:1]); tb.meta_set(conp, "open_list", "1"); tb.meta_set(conp, "backlog_1", "1")
+BID.append({"id": "t8", "armepsId": 98, "authorityName": "Գյումրու համայնքապետարան", "code": "Q-ԳՀԱՊՁԲ-26/8", "title": "աթոռներ",
+            "titleRu": "", "titleEn": "", "state": "EVALUATION", "procedureType": RFQ,
+            "tenderSubmissionDeadline": ms(NOW - dt.timedelta(hours=1))})
+SUP["t8"] = []
+LIST75 = "".join(ROW.format(rid=r) for r in [101])
+n, pn = len(sent), len(private)
+tb.cmd_run(conp, tb.Armeps(FakeSession()), nopriv)
+assert len(private) == pn and len(sent) == n + 1 and sent[-1].startswith("🆕"), sent[n:]
+assert conp.execute("SELECT reported FROM results WHERE rid=98").fetchone() == (1,)
 
 # --- лимит первого запуска: из 8 подходящих публикуются 5, остальные запоминаются
 for r in range(201, 209):
