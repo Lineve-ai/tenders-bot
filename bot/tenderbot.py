@@ -58,7 +58,10 @@ BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHT
 DEFAULT_ALWAYS_SHOW = "-"
 # Заказчики, чьи закупки не показывать совсем. По умолчанию — Минобороны (цены не раскрывает).
 # Сравнивается с названием заказчика и кодом закупки (коды Минобороны начинаются с «ՀՀ ՊՆ»).
-DEFAULT_EXCLUDE_AUTHORITY = "պաշտպանության նախարարություն|ՀՀ ?ՊՆ[- ]"
+DEFAULT_EXCLUDE_AUTHORITY = "-"     # с 19.11.2026 никого не исключаем (раньше — Минобороны)
+# Заказчики, чьи закупки публикуются только при известной цене (лимит должен быть проверяем).
+# Минобороны часто не раскрывает цену — такие его закупки пропускаем.
+PRICE_REQUIRED_AUTHORITY = re.compile("պաշտպանության նախարարություն|ՀՀ ?ՊՆ[- ]", re.I)
 
 
 # ---------------------------------------------------------------- settings
@@ -74,7 +77,7 @@ def load_settings(env=None):
         "TELEGRAM_TOKEN": get("TELEGRAM_BOT_TOKEN", ""),
         "CHAT_ID": get("TELEGRAM_CHANNEL", ""),
         "MAX_LOT_PRICE": get("MAX_LOT_PRICE", "6000000"),
-        "EXCLUDE_CPV": get("EXCLUDE_CPV", "09,15,33"),        # 09 топливо, 15 продукты, 33 медицина
+        "EXCLUDE_CPV": get("EXCLUDE_CPV", "09,33"),           # 09 топливо, 33 медицина (продукты 15 — с 19.11 показываем)
         "POST_IF_NO_PRICE": get("POST_IF_NO_PRICE", "yes"),   # публиковать, если смету не удалось прочитать
         "HISTORY_DAYS": get("HISTORY_DAYS", "90"),
         "ALWAYS_SHOW": get("ALWAYS_SHOW", DEFAULT_ALWAYS_SHOW),
@@ -95,7 +98,7 @@ def load_settings(env=None):
         ex = cfg["EXCLUDE_AUTHORITY"]
         cfg["EXCLUDE_AUTHORITY"] = re.compile(ex, re.I) if ex not in ("-", "no", "нет") else None
     except re.error:
-        cfg["EXCLUDE_AUTHORITY"] = re.compile(DEFAULT_EXCLUDE_AUTHORITY, re.I)
+        cfg["EXCLUDE_AUTHORITY"] = None
     return cfg
 
 
@@ -262,7 +265,7 @@ def ptype_from_code(code):
     return ""
 
 
-FOOD_FUEL_MED = re.compile(r"վառելիք|դիզել|բենզին|սնունդ|սննդ|դեղ|բժշկական|топлив|бензин|дизел|продукт|лекарств|медицин", re.I)
+FOOD_FUEL_MED = re.compile(r"վառելիք|դիզել|բենզին|դեղ|բժշկական|топлив|бензин|дизел|лекарств|медицин", re.I)  # топливо и медицина (без CPV)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -696,7 +699,8 @@ def format_new_post(c, info, cfg, stats, prev, special=False):
         kind = PTYPE_HY.get(ptype_key(c.get("ptype")), "գնում")
         head = f"⚛️ <b>ԱՏՈՄԱՅԻՆ ԷԼԵԿՏՐԱԿԱՅԱՆ — {kind.upper()}</b>" + (" · կրկնակի հայտարարություն" if prev else "")
     else:
-        head = "🔁 <b>ԿՐԿՆԱԿԻ ՀԱՅՏԱՐԱՐՎԱԾ ԳՆՈՒՄ</b>" if prev else "🆕 <b>ԱՊՐԱՆՔՆԵՐԻ ՆՈՐ ԳՆՈՒՄ</b>"
+        kind_head = "ԾԱՌԱՅՈՒԹՅՈՒՆՆԵՐԻ ՆՈՐ ԳՆՈՒՄ" if ptype_key(c.get("ptype")) == "services" else "ԱՊՐԱՆՔՆԵՐԻ ՆՈՐ ԳՆՈՒՄ"
+        head = "🔁 <b>ԿՐԿՆԱԿԻ ՀԱՅՏԱՐԱՐՎԱԾ ԳՆՈՒՄ</b>" if prev else f"🆕 <b>{kind_head}</b>"
     lines = [head, "", f"<b>{esc(c['authority'])}</b>", esc(post_title(c)),
              f"Ծածկագիր՝ {esc(c['code'])} · {esc(procedure_hy(c['procedure']))}",
              f"Հայտերի ընդունման վերջնաժամկետ՝ <b>{fmt_date(c['deadline'])}</b>", ""]
@@ -724,7 +728,7 @@ def format_new_post(c, info, cfg, stats, prev, special=False):
     if info["term"]:
         lines.append(f"Մատակարարման ժամկետ՝ {esc(info['term'][:150])}")
     docs = [esc(d) for d in info["docs_needed"][:8]]
-    g = guarantee_doc(info, [l["price"] for l in (shown if info["lots"] and priced else [])])
+    g = guarantee_doc(info, [l["price"] for l in (shown if info["lots"] and priced else [])], c.get("cpv") or ())
     if g:
         docs.append(g)
     if docs:
@@ -736,14 +740,15 @@ def format_new_post(c, info, cfg, stats, prev, special=False):
     return "\n".join(lines)
 
 
-def guarantee_doc(info, prices):
+def guarantee_doc(info, prices, cpv=()):
     """Обеспечение договора — строкой в списке документов. До 25 млн драм — заявление о неустойке
     (без замораживания денег), дороже — банковская гарантия или деньги."""
     pct = info.get("contract_guarantee")
     if not pct:
         return None
     priced = [p for p in prices if p is not None]
-    if not priced or max(priced) <= PENALTY_FORM_LIMIT:
+    design = any(str(x).startswith("71") for x in (cpv or ()))      # проектирование, экспертиза, надзор
+    if not design and (not priced or max(priced) <= PENALTY_FORM_LIMIT):
         return f"Պայմանագրի ապահովում՝ տուժանքի մասին միակողմանի հայտարարություն (կամ ապահովում {pct}% չափով)"
     return f"Պայմանագրի ապահովում՝ բանկային երաշխիք կամ կանխիկ գումար ({pct}% չափով)"
 
@@ -792,6 +797,15 @@ def send_telegram(cfg, text, session=None, chat=None):
 
 
 # ---------------------------------------------------------------- jobs
+
+def is_services_code(code):
+    return "ԾՁԲ" in (code or "")
+
+
+def kind_ok(ptype):
+    """Какие виды закупок публикуем: товары и (с 19.11.2026) услуги. Работы — нет."""
+    return ptype_key(ptype) in ("goods", "services")
+
 
 def is_goods_code(code):
     return "ԱՊՁԲ" in (code or "")
@@ -856,7 +870,7 @@ def job_results(con, api, cfg):
         if is_excluded(cfg, r["authority_raw"], r["code"]) and not special:
             con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
             continue
-        if not ((r["goods"] or special) and not r["single_source"] and r["n_bidders"] <= 1):
+        if not ((r["goods"] or is_services_code(r["code"]) or special) and not r["single_source"] and r["n_bidders"] <= 1):
             con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
             continue
         c = con.execute("SELECT title_hy, cpv, min_lot_price FROM cft WHERE rid=?", (r["rid"],)).fetchone()
@@ -868,13 +882,14 @@ def job_results(con, api, cfg):
                     (not cpv and FOOD_FUEL_MED.search(r["title"] + " " + title)):
                 con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
                 continue
-            if cheapest and cheapest > cfg["MAX_LOT_PRICE"]:
+            if (cheapest and cheapest > cfg["MAX_LOT_PRICE"]) or \
+                    (not cheapest and PRICE_REQUIRED_AUTHORITY.search(f"{r['authority_raw']} {r['code']}")):
                 con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
                 continue
         if not cfg["PRIVATE_CHAT"]:     # итоги с 0–1 заявкой идут только в закрытый канал
             con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
             continue
-        stats = authority_stats(con, r["authority_raw"], r["rid"], goods_only=not special)
+        stats = authority_stats(con, r["authority_raw"], r["rid"], goods_only=not special and bool(r["goods"]))
         prev = failed_attempts(previous_attempts(con, r["authority_raw"], r["title"], r["rid"]))
         send_telegram(cfg, format_result_post(r, title, stats, prev, cheapest, special), chat=cfg["PRIVATE_CHAT"])
         con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
@@ -907,15 +922,16 @@ def check_cft(api, cfg, rid):
     if c["special"]:
         suitable = bool(is_open)        # атомная станция: товары, услуги и работы, любая цена
     else:
-        suitable = bool(is_open and c["ptype"].lower().startswith("suppl")
+        suitable = bool(is_open and kind_ok(c["ptype"])
                         and not any(code.startswith(x) for code in c["cpv"] for x in cfg["EXCLUDE_CPV"]))
     if not suitable:
         return c, None, None, False
     info = analyse_documents(api, rid)
     prices = [l["price"] for l in info["lots"] if l["price"] is not None]
     min_price = min(prices) if prices else None
+    price_required = bool(PRICE_REQUIRED_AUTHORITY.search(f"{c['authority']} {c['code']}"))
     ok = c["special"] or (min_price is not None and min_price <= cfg["MAX_LOT_PRICE"]) or \
-        (min_price is None and cfg["POST_IF_NO_PRICE"])
+        (min_price is None and cfg["POST_IF_NO_PRICE"] and not price_required)
     return c, info, min_price, bool(ok)
 
 
@@ -948,7 +964,7 @@ def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
         posted = 0
         if ok:
             special = c.get("special", False)
-            stats = authority_stats(con, c["authority"], goods_only=not special)
+            stats = authority_stats(con, c["authority"], goods_only=not special and ptype_key(c["ptype"]) == "goods")
             prev = failed_attempts(previous_attempts(con, c["authority"], c["title_hy"], rid))
             # в открытом канале — обычный пост; пометка 🔁 и прошлые попытки — только в закрытом
             send_telegram(cfg, format_new_post(c, info, cfg, stats, [], special))
@@ -962,15 +978,16 @@ def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
         + ("" if complete else " (полный список не открылся, взяты только самые новые)"))
 
 
-def cmd_seed(con, api, cfg):
+def cmd_seed(con, api, cfg, accept=None):
+    accept = accept or (lambda t: is_goods_code(t.get("code")) or is_services_code(t.get("code"))
+                        or is_special(cfg, t.get("authorityName"), t.get("code")))
     now = dt.datetime.now()
     start = now - dt.timedelta(days=cfg["HISTORY_DAYS"])
     total = 0
     d = start
     while d < now:                       # по 15 дней, чтобы не делать огромных запросов
         d2 = min(d + dt.timedelta(days=15), now)
-        tenders = [t for t in api.bid_report(d, d2)
-                   if is_goods_code(t.get("code")) or is_special(cfg, t.get("authorityName"), t.get("code"))]
+        tenders = [t for t in api.bid_report(d, d2) if accept(t)]
         total += len(store_results(con, api, tenders, report=False))
         log(f"  история {d:%d.%m}–{d2:%d.%m}: всего {total}")
         d = d2
@@ -989,6 +1006,18 @@ def cmd_run(con, api, cfg):
         meta_set(con, "backlog_1", dt.datetime.now().isoformat())
         if n:
             log(f"Возвращаю в обработку ранее запомненные открытые закупки: {n}")
+    if not meta_get(con, "seed_services"):
+        # Разово (19.11.2026): в канал добавлены услуги — догружаем их историю за 90 дней для оценки конкуренции
+        if not first_run:
+            log("Догружаю историю закупок услуг за", cfg["HISTORY_DAYS"], "дней…")
+            try:
+                cmd_seed(con, api, cfg, accept=lambda t: is_services_code(t.get("code")))
+            except Exception as e:
+                log("  история услуг не загрузилась, попробую в следующий раз:", repr(e)[:150])
+            else:
+                meta_set(con, "seed_services", dt.datetime.now().isoformat())
+        else:
+            meta_set(con, "seed_services", dt.datetime.now().isoformat())
     requeue_after_limit_raise(con, cfg)
     first_new = con.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 0
     bug, site_down = False, False
@@ -1031,7 +1060,7 @@ def build_weekly_digest(con, cfg, now=None, top=5):
                        (now.isoformat(), (now - dt.timedelta(days=7)).isoformat())).fetchall()
     items = []
     for rid, authority, t_hy, t_ru, deadline, price in rows:
-        st = authority_stats(con, authority)
+        st = authority_stats(con, authority, goods_only=False)
         if st and st["count"] >= 3:
             items.append((st["avg"], -st["low"], rid, authority, t_hy or t_ru or "", deadline, price, st))
     items.sort(key=lambda x: (x[0], x[1], x[5] or ""))

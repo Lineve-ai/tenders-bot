@@ -183,13 +183,13 @@ tb.send_telegram = lambda cfg, text, session=None, chat=None: (private if chat e
 # атомная станция по умолчанию идёт по общим правилам
 assert tb.load_settings({})["ALWAYS_SHOW"] is None and not tb.is_special(tb.load_settings({}), NPP, "ՀԱԷԿ-ԳՀԾՁԲ-28/26")
 plain = tb.load_settings({"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_CHANNEL": "tenders_am"})
-c, info, mp, ok = tb.check_cft(tb.Armeps(FakeSession()), plain, 105)     # услуги станции — не публикуются
+c, info, mp, ok = tb.check_cft(tb.Armeps(FakeSession()), plain, 105)     # услуги станции на 25 млн — дороже лимита по умолчанию (6 млн), не публикуются
 assert ok is False, c
 # дальше в тестах особое правило для станции включено явно (оно остаётся как настройка)
 cfg = tb.load_settings({"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_CHANNEL": "tenders_am", "MAX_LOT_PRICE": "",
                         "ALWAYS_SHOW": "ատոմային էլեկտրակայան|ՀԱԷԿ", "PRIVATE_CHANNEL": "-1009999"})
 assert cfg["PRIVATE_CHAT"] == "-1009999"
-assert cfg["MAX_LOT_PRICE"] == 6000000 and cfg["EXCLUDE_CPV"] == ["09", "15", "33"] and cfg["CHAT_ID"] == "@tenders_am"
+assert cfg["MAX_LOT_PRICE"] == 6000000 and cfg["EXCLUDE_CPV"] == ["09", "33"] and cfg["CHAT_ID"] == "@tenders_am"
 
 # --- отдельные функции
 assert tb.parse_amount("40 000") == 40000 and tb.parse_amount("25200000") == 25200000
@@ -258,15 +258,23 @@ assert "միջինում 4.0 մասնակից (🟡 միջին մրցակցու�
 assert "драм" not in post and "Код" not in post, post
 assert post.startswith("🆕"), post
 
-# Минобороны не показывается: ни новые объявления, ни итоги; другие заказчики (в том числе МВД) — показываются
+# Минобороны: с 19.11 показывается по общим правилам, но только если цена известна (лимит проверяем)
 MODA = "ՀՀ պաշտպանության նախարարություն"
-assert tb.is_excluded(cfg, MODA, "ՀՀ ՊՆ-ԲՄԱՊՁԲ-26-1/11") and tb.is_excluded(cfg, "ՊՆ զորամաս", "ՀՀ ՊՆ-ԳՀԱՊՁԲ-27/3")
-assert not tb.is_excluded(cfg, "ՀՀ ներքին գործերի նախարարություն", "ՀՀ ՆԳՆ ԳՀԱՊՁԲ-2027/Է-3")
-assert not tb.is_excluded(cfg, NPP, "ՀԱԷԿ-ԳՀԱՊՁԲ-41/26")
-assert not tb.is_excluded(tb.load_settings({"EXCLUDE_AUTHORITY": "нет"}), MODA, "ՀՀ ՊՆ-ԲՄԱՊՁԲ-26-1/11")
+assert not tb.is_excluded(cfg, MODA, "ՀՀ ՊՆ-ԲՄԱՊՁԲ-26-1/11") and tb.load_settings({})["EXCLUDE_AUTHORITY"] is None
+assert tb.is_excluded(tb.load_settings({"EXCLUDE_AUTHORITY": "պաշտպանության"}), MODA, "")     # исключить можно настройкой
+MOD_NOPRICE = make_docx([], [[["Չափաբաժնի", "Չափաբաժնի անվանումը"], ["համարը", "Գնման գինը /ՀՀ դրամ/", ""],
+                              ["1", "-----------", "մարտկոց"]]], [])
+MOD_PRICE = make_docx([], [[["Չափաբաժնի", "Չափաբաժնի անվանումը"], ["համարը", "Գնման գինը /ՀՀ դրամ/", ""],
+                            ["1", "2 340 000", "ներկ"]]], [])
+FILES[8001], FILES[8002] = MOD_NOPRICE, MOD_PRICE
 PAGES[401] = view_page("ապրանքներ", "товары", "ՀՀ ՊՆ-ԲՄԱՊՁԲ-26-1/11", authority=MODA, proc="Open")
+PAGES[403] = view_page("ներկեր", "краски", "ՀՀ ՊՆ-ԳՀԱՊՁԲ-27-23/2", authority=MODA)
+DOCS[401] = '<a href="#" onclick="downloadDocForAnonymous(8001)">Հրավեր.docx</a>'
+DOCS[403] = '<a href="#" onclick="downloadDocForAnonymous(8002)">Հրավեր.docx</a>'
 c, info, mp, ok = tb.check_cft(tb.Armeps(FakeSession()), cfg, 401)
-assert ok is False and info is None
+assert ok is False and info is not None and mp is None          # цена не раскрыта — не публикуем
+c, info, mp, ok = tb.check_cft(tb.Armeps(FakeSession()), cfg, 403)
+assert ok is True and mp == 2340000                             # цена есть и в пределах лимита — публикуем
 dbm = tempfile.mktemp(suffix=".db"); conm = tb.db_connect(dbm)
 tb.store_results(conm, tb.Armeps(FakeSession()), BID)                 # история есть
 BIDM = [{"id": "tm", "armepsId": 402, "authorityName": MODA, "code": "ՀՀ ՊՆ-ԳՀԱՊՁԲ-26/7", "title": "x", "titleRu": "товары МО",
@@ -276,8 +284,20 @@ class ModBid(FakeSession):
     def post(self, url, json=None, data=None, timeout=None):
         if url.endswith("/list-tender"): return Resp(js={"status": 0, "data": BIDM})
         return super().post(url, json=json, data=data, timeout=timeout)
-sent.clear(); tb.job_results(conm, tb.Armeps(ModBid()), cfg)
-assert not sent and conm.execute("SELECT reported FROM results WHERE rid=402").fetchone() == (1,)
+pn = len(private); tb.job_results(conm, tb.Armeps(ModBid()), cfg)      # итог МО без известной цены — не публикуем
+assert len(private) == pn and conm.execute("SELECT reported FROM results WHERE rid=402").fetchone() == (1,)
+
+# услуги и продукты питания — публикуются; топливо и медицина — нет
+c, info, mp, ok = tb.check_cft(tb.Armeps(FakeSession()), cfg, 103)
+assert ok is True and tb.ptype_key(c["ptype"]) == "services"
+assert tb.format_new_post(c, info, cfg, None, []).startswith("🆕 <b>ԾԱՌԱՅՈՒԹՅՈՒՆՆԵՐԻ ՆՈՐ ԳՆՈՒՄ</b>")
+PAGES[404] = view_page("մթերք", "продукты", "X-ԳՀԱՊՁԲ-26/4", cpv="15811100-Bread")
+assert tb.check_cft(tb.Armeps(FakeSession()), cfg, 404)[3] is True
+assert tb.check_cft(tb.Armeps(FakeSession()), cfg, 104)[3] is False                 # дизель
+PAGES[405] = view_page("շինարարություն", "работы", "X-ԳՀԱՇՁԲ-26/5", ptype="Works", cpv="45000000-Works")
+assert tb.check_cft(tb.Armeps(FakeSession()), cfg, 405)[3] is False                 # работы — нет
+# обеспечение для проектирования/надзора (CPV 71) — гарантия или деньги даже до 25 млн
+assert "բանկային երաշխիք" in tb.guarantee_doc({"contract_guarantee": 10}, [500000], ["71521000"])
 
 # оценка конкуренции
 assert tb.competition_label(1.4, 12) == "🟢 ցածր մրցակցություն" and tb.competition_label(6.2, 30) == "🔴 բարձր մրցակցություն"
@@ -322,7 +342,8 @@ con = tb.db_connect(db)
 api = tb.Armeps(FakeSession())
 assert tb.cmd_run(con, api, cfg) is True
 print(f"первый запуск: постов {len(sent)}")
-assert len(sent) == 2, sent                       # 2 подходящие закупки товаров, итогов при первом запуске нет
+assert len(sent) == 3, sent                       # 2 закупки товаров + 1 услуг, итогов при первом запуске нет
+assert sent[2].startswith("🆕 <b>ԾԱՌԱՅՈՒԹՅՈՒՆՆԵՐԻ"), sent[2]
 # окна Ноемберяна = повтор: в открытом канале обычный пост, в закрытом — с пометкой 🔁 и прошлыми попытками
 assert sent[0].startswith("🆕") and "նախորդ փորձերը" not in sent[0], sent[0]
 assert len(private) == 1 and private[0].startswith("🔁") and "Այս գնման նախորդ փորձերը" in private[0], private
@@ -504,6 +525,19 @@ assert tb.should_delete_old_post("🆕 <b>НОВАЯ ЗАКУПКА ТОВАРО
 assert tb.should_delete_old_post("⚛️ ԱՏՈՄԱՅԻՆ ԷԼԵԿՏՐԱԿԱՅԱՆ — ԱՊՐԱՆՔՆԵՐ") and tb.should_delete_old_post("🔁 ԿՐԿՆԱԿԻ")
 assert not tb.should_delete_old_post("🆕 ԱՊՐԱՆՔՆԵՐԻ ՆՈՐ ԳՆՈՒՄ\n• 1. Калька — 33 750 դրամ")
 assert not tb.should_delete_old_post("📢 ՊԵՏԱԿԱՆ ԳՆՈՒՄՆԵՐ ՀԱՅԱՍՏԱՆՈՒՄ") and not tb.should_delete_old_post("")
+
+# --- разовая догрузка истории услуг: только если бот уже работал, и только один раз
+dbs = tempfile.mktemp(suffix=".db"); cons = tb.db_connect(dbs)
+tb.store_results(cons, tb.Armeps(FakeSession()), BID[:1]); tb.meta_set(cons, "open_list", "1"); tb.meta_set(cons, "backlog_1", "1")
+seeded = []
+orig_seed = tb.cmd_seed
+tb.cmd_seed = lambda con, api, cfg, accept=None: seeded.append(accept)
+tb.cmd_run(cons, tb.Armeps(FakeSession()), cfg)
+tb.cmd_run(cons, tb.Armeps(FakeSession()), cfg)
+tb.cmd_seed = orig_seed
+assert len(seeded) == 1 and seeded[0]({"code": "X-ԳՀԾՁԲ-1"}) and not seeded[0]({"code": "X-ԳՀԱՊՁԲ-1"})
+assert tb.meta_get(cons, "seed_services")
+sent.clear()
 
 # --- много новых итогов сразу (загрузка истории в несколько потоков)
 many = [dict(BID[2], id=f"m{i}", armepsId=1000 + i) for i in range(30)]
