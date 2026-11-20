@@ -225,7 +225,20 @@ def fmt_date(iso):
 
 
 def cft_link(rid):
+    # Язык страницы armeps хранит в сессии браузера: при первом заходе по прямой ссылке страница
+    # открывается по-английски, параметра для армянского нет (проверено 20.11.2026) —
+    # переключить можно кнопкой «Հայերեն» вверху страницы, она возвращает на ту же страницу.
     return f"{BASE}/epps/cft/prepareViewCfTWS.do?resourceId={rid}"
+
+
+def docs_link(rid):
+    """Список документов закупки (приглашение, техзадание, формы) — без регистрации."""
+    return f"{BASE}/epps/cft/listContractDocuments.do?resourceId={rid}"
+
+
+def links_lines(rid):
+    return [f'🔗 <a href="{cft_link(rid)}">Հայտարարությունը armeps.am-ում</a>',
+            f'📄 <a href="{docs_link(rid)}">Հրավերը և փաստաթղթերը</a>']
 
 
 # Тексты постов в канале — по-армянски
@@ -736,7 +749,7 @@ def format_new_post(c, info, cfg, stats, prev, special=False):
     hist = history_lines(stats, prev)
     if hist:
         lines += [""] + [esc(x) for x in hist]
-    lines += ["", f'🔗 <a href="{cft_link(c["rid"])}">Հայտարարությունը armeps.am-ում</a>']
+    lines += [""] + links_lines(c["rid"])
     return "\n".join(lines)
 
 
@@ -770,7 +783,7 @@ def format_result_post(r, title, stats, prev, cheapest, special=False):
     hist = history_lines(stats, prev)
     if hist:
         lines += [""] + [esc(x) for x in hist]
-    lines += ["", f'🔗 <a href="{cft_link(r["rid"])}">Հայտարարությունը armeps.am-ում</a>']
+    lines += [""] + links_lines(r["rid"])
     return "\n".join(lines)
 
 
@@ -1076,7 +1089,7 @@ def build_weekly_digest(con, cfg, now=None, top=5):
         extra = f" · ամենաէժան չափաբաժին՝ {amd(price)}" if price else ""
         lines.append(f"Միջինում {avg:.1f} մասնակից ({competition_label(avg, st['count'])}) · "
                      f"վերջնաժամկետ՝ {fmt_date(deadline)[:10]}{extra}")
-        lines.append(f'🔗 <a href="{cft_link(rid)}">Հայտարարությունը</a>')
+        lines.append(f'🔗 <a href="{cft_link(rid)}">Հայտարարությունը</a> · 📄 <a href="{docs_link(rid)}">Փաստաթղթերը</a>')
         lines.append("")
     lines.append("Օգնություն փաստաթղթերի և գնման ընտրության հարցում՝ @eva_lineve")
     return "\n".join(lines)

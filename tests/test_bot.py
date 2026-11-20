@@ -526,6 +526,9 @@ assert tb.should_delete_old_post("⚛️ ԱՏՈՄԱՅԻՆ ԷԼԵԿՏՐԱԿԱՅԱ
 assert not tb.should_delete_old_post("🆕 ԱՊՐԱՆՔՆԵՐԻ ՆՈՐ ԳՆՈՒՄ\n• 1. Калька — 33 750 դրամ")
 assert not tb.should_delete_old_post("📢 ՊԵՏԱԿԱՆ ԳՆՈՒՄՆԵՐ ՀԱՅԱՍՏԱՆՈՒՄ") and not tb.should_delete_old_post("")
 
+# ссылки: карточка и сразу список документов
+assert 'listContractDocuments.do?resourceId=101">Հրավերը և փաստաթղթերը</a>' in tb.format_new_post(*tb.check_cft(tb.Armeps(FakeSession()), cfg, 101)[:2], cfg, None, [])
+
 # --- разовая догрузка истории услуг: только если бот уже работал, и только один раз
 dbs = tempfile.mktemp(suffix=".db"); cons = tb.db_connect(dbs)
 tb.store_results(cons, tb.Armeps(FakeSession()), BID[:1]); tb.meta_set(cons, "open_list", "1"); tb.meta_set(cons, "backlog_1", "1")
