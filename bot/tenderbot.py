@@ -602,10 +602,13 @@ def parse_invitation(tables, text):
                     break
     g = (re.search(r"обеспечени[а-я]*\s+договора[^.]{0,80}?(\d{1,2})\s*процент", text, re.I)
          or re.search(r"պայմանագրի\s+ապահով[^.]{0,150}?(\d{1,2})\s*տոկոս", text, re.I))
-    return {"lots": lots, "term": term, "contract_guarantee": int(g.group(1)) if g else None}
+    return {"lots": lots, "term": term, "contract_guarantee": int(g.group(1)) if g else None,
+            "clauses": clause_items(text)}
 
 
 DOC_NAMES = [
+    (r"շահառու", "Իրական շահառուների մասին տեղեկություն"),
+    (r"ենթակապալ", "Ենթակապալի պայմանագիր (եթե ներգրավում եք ենթակապալառու)"),
     (r"դիմում|հայտարարագ", "Մասնակցության դիմում-հայտարարություն"),
     (r"նկարագ", "Առաջարկվող ապրանքի նկարագիր"),
     (r"գնային առաջարկ", "Գնային առաջարկ"),
@@ -620,6 +623,37 @@ DOC_NAMES = [
 ]
 
 
+def shorten(text, n):
+    """Обрезает по границе слова, чтобы не было обрывков вроде «ոռոգմա»."""
+    text = (text or "").strip()
+    if len(text) <= n:
+        return text
+    cut = text[:n].rsplit(" ", 1)[0].rstrip(" ,.;:–-")
+    return (cut if len(cut) > n // 2 else text[:n]) + "…"
+
+
+CLAUSE_ITEM = re.compile(r"^\d\)\s*(.{3,70}?)[\s,.;։]*$")
+
+
+def clause_items(text):
+    """Пункты вида «2.4 Участник должен иметь: 1) лицензию 2) опыт 3) …» из текста приглашения
+    (берётся первое упоминание пункта — часть 1 приглашения)."""
+    out, lines = {}, text.split("\n")
+    for i, line in enumerate(lines):
+        m = re.match(r"^(\d{1,2}\.\d{1,2})\s", line)
+        if not m or m.group(1) in out:
+            continue
+        items = []
+        for nxt in lines[i + 1:i + 9]:
+            im = CLAUSE_ITEM.match(nxt.strip())
+            if not im:
+                break
+            items.append(im.group(1))
+        if len(items) >= 2:
+            out[m.group(1)] = items
+    return out
+
+
 def parse_c4t(xml_bytes):
     root = ET.fromstring(xml_bytes)
     out = []
@@ -628,11 +662,18 @@ def parse_c4t(xml_bytes):
         label = re.sub(r"^\d+\s*", "", label).strip(" `'.:;")
         if not label:
             continue
+        clause = re.search(r"հրավերի.{0,40}?(\d{1,2}[.․]\d{1,2})\s*կետ", label, re.I)
         ru = next((r for pat, r in DOC_NAMES if re.search(pat, label, re.I)), None)
         m = re.fullmatch(r"Հավելված\s*N?\s*([\d.․]+)", label, re.I)
+        if clause and not ru:
+            # «սույն հրավերի 1-ին մասի 2.4 կետի 1-ին ենթակետով պահանջվող…» — несколько строк про один пункт
+            ru = f"Հրավերի {clause.group(1).replace('․', '.')} կետով պահանջվող փաստաթղթեր"
         if not ru and m:
             ru = "Հավելված " + m.group(1).replace("․", ".")
-        item = ru or (label[:90] + ("…" if len(label) > 90 else ""))
+        if not ru:
+            label = label.rstrip(" ,.;։")
+            label = label[:1].upper() + label[1:]
+        item = ru or shorten(label, 90)
         if item not in out:
             out.append(item)
     return out
@@ -726,6 +767,23 @@ def history_lines(stats, prev):
     return out
 
 
+def same_as_title(lot_name, title):
+    """Единственный лот, который повторяет название закупки, — показываем только цену."""
+    a, b = norm_key(lot_name), norm_key(title)
+    return bool(a) and (a[:40] in b or b[:40] in a)
+
+
+def norm_key(t):
+    return re.sub(r"[^\w]+", " ", (t or "").lower()).strip()
+
+
+def expand_clause(doc, clauses):
+    m = re.fullmatch(r"Հրավերի (\d+\.\d+) կետով պահանջվող փաստաթղթեր", doc)
+    if m and clauses.get(m.group(1)):
+        return f"{doc}՝ {', '.join(clauses[m.group(1)][:5])}"
+    return doc
+
+
 def post_title(c):
     """Название закупки для поста: армянское, если есть."""
     return c.get("title_hy") or c.get("title_ru") or ""
@@ -753,15 +811,18 @@ def format_new_post(c, info, cfg, stats, prev, special=False):
         shown = sorted(info["lots"], key=lambda l: l["n"])
         lines.append(f"Պատվիրատուն գինը չի հրապարակում։ Չափաբաժիններ՝ {len(shown)}")
         for l in shown[:15]:
-            lines.append(f"• {l['n']}. {esc(l['name'][:80])}")
+            lines.append(f"• {l['n']}. {esc(shorten(l['name'], 90))}")
         if len(shown) > 15:
             lines.append(f"…և ևս {len(shown) - 15}")
     elif info["lots"]:
         # атомная станция — все лоты; остальные — только лоты в пределах лимита (сам лимит в посте не пишем)
         shown = sorted(info["lots"] if special else cheap, key=lambda l: l["n"])
-        lines.append(f"Չափաբաժիններ՝ {len(shown)}")
-        for l in shown[:15]:
-            lines.append(f"• {l['n']}. {esc(l['name'][:80])} — {price_of(l)}")
+        if len(shown) == 1 and len(info["lots"]) == 1 and same_as_title(shown[0]["name"], post_title(c)):
+            lines.append(f"Գինը՝ <b>{price_of(shown[0])}</b>")      # один лот = вся закупка, название не повторяем
+        else:
+            lines.append(f"Չափաբաժիններ՝ {len(shown)}")
+            for l in shown[:15]:
+                lines.append(f"• {l['n']}. {esc(shorten(l['name'], 90))} — {price_of(l)}")
         if len(shown) > 15:
             lines.append(f"…և ևս {len(shown) - 15}")
         if not special and len(cheap) < len(priced):
@@ -772,7 +833,7 @@ def format_new_post(c, info, cfg, stats, prev, special=False):
         lines.append("Չափաբաժինների գները ավտոմատ կարդալ չհաջողվեց․ տե՛ս հայտարարության փաստաթղթերը։")
     if info["term"]:
         lines.append(f"Մատակարարման ժամկետ՝ {esc(info['term'][:150])}")
-    docs = [esc(d) for d in info["docs_needed"][:8]]
+    docs = [esc(expand_clause(d, info.get("clauses") or {})) for d in info["docs_needed"][:8]]
     g = guarantee_doc(info, [l["price"] for l in (shown if info["lots"] and priced else [])], c.get("cpv") or ())
     if g:
         docs.append(g)
