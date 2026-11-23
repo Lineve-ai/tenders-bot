@@ -611,8 +611,10 @@ cc = {"rid": 77, "authority": "Գ դպրոց", "title_hy": "Գրատախտակն
       "deadline": "2026-12-01T10:00:00", "ptype": "Supplies"}
 sp = tb.suppliers_post(conc, cc, {"lots": [{"n": 1, "name": "Գրատախտակ մարկերային", "price": 90000}]})
 print(sp, "\n" + "-" * 60)
-assert sp.startswith("👥 <b>ՈՎ ԿԱՐՈՂ Է ՀԵՏԱՔՐՔՐՎԵԼ</b>") and "ՀՎՀՀ 111" in sp and "a@x.am" in sp and "պայմանագրեր՝ 2" in sp
-assert "Բ ՍՊԸ</b> · ՀՎՀՀ 222 ⭐" in sp and "55 000" in sp and "Զ ԱՁ (×2); Ա ՍՊԸ" in sp and "resourceId=77" in sp
+assert sp.startswith("👥 <b>КТО МОЖЕТ ЗАИНТЕРЕСОВАТЬСЯ</b>") and "ИНН 111" in sp and "a@x.am" in sp and "договоров: 2" in sp
+assert "Բ ՍՊԸ</b> · ИНН 222 ⭐" in sp and "55 000 драм" in sp and "Զ ԱՁ (×2); Ա ՍՊԸ" in sp and "resourceId=77" in sp
+assert "Похожие товары уже поставляли" in sp and "Գրատախտակների ձեռքբերում" in sp     # нет русского названия — армянское
+assert "Закупка досок" in tb.suppliers_post(conc, dict(cc, title_ru="Закупка досок"), {"lots": [{"n": 1, "name": "Գրատախտակ", "price": 1}]})
 assert "Թ1 ՍՊԸ" not in sp and "Գ ՍՊԸ" not in sp
 assert tb.format_suppliers_post(cc, [], []) is None
 # в закрытый канал при новой закупке (если есть что показать); в открытый — ничего лишнего

@@ -1241,28 +1241,31 @@ def authority_bidders(con, authority, exclude_rid=0, top=10):
 
 
 def format_suppliers_post(c, firms, bidders, services=False):
+    """Список «кто может заинтересоваться» — по-русски (это рабочий инструмент хозяйки канала, не для подписчиков).
+    Названия фирм, заказчиков и предметы договоров — как в реестре (по-армянски)."""
     if not firms and not bidders:
         return None
-    t = post_title(c)
+    t = c.get("title_ru") or post_title(c)
     t = t if len(t) <= 150 else t[:147] + "…"
-    lines = ["👥 <b>ՈՎ ԿԱՐՈՂ Է ՀԵՏԱՔՐՔՐՎԵԼ</b>", "", f"<b>{esc(c['authority'])}</b>", esc(t),
-             f"Ծածկագիր՝ {esc(c.get('code'))} · վերջնաժամկետ՝ {fmt_date(c.get('deadline'))}"]
+    lines = ["👥 <b>КТО МОЖЕТ ЗАИНТЕРЕСОВАТЬСЯ</b>", "", f"<b>{esc(c['authority'])}</b>", esc(t),
+             f"Код: {esc(c.get('code'))} · приём заявок до {fmt_date(c.get('deadline'))}"]
     if firms:
-        what = "ծառայություններ" if services else "ապրանքներ"
-        lines += ["", f"<b>Նման {what} արդեն մատակարարել են</b> (պայմանագրեր, վերջին 12 ամիս)՝"]
+        what = "услуги" if services else "товары"
+        lines += ["", f"<b>Похожие {what} уже поставляли</b> (договоры за последние 12 месяцев):"]
         for i, f in enumerate(firms, 1):
-            head = f"{i}. <b>{esc(f['name'])}</b>" + (f" · ՀՎՀՀ {esc(f['tin'])}" if f["tin"] else "") \
+            head = f"{i}. <b>{esc(f['name'])}</b>" + (f" · ИНН {esc(f['tin'])}" if f["tin"] else "") \
                 + (" ⭐" if f["same"] else "")
             subj = f["subject"] if len(f["subject"] or "") <= 60 else f["subject"][:57] + "…"
-            info = [esc(f["email"]) if f["email"] else "էլ. հասցե չկա", f"պայմանագրեր՝ {f['n']}"]
-            last = f"վերջինը՝ «{esc(subj)}»" + (f", {amd(round(f['value']))}" if f["value"] else "")
+            info = [esc(f["email"]) if f["email"] else "e-mail не указан", f"договоров: {f['n']}"]
+            last = f"последний: «{esc(subj)}»" + (f", {money(round(f['value']))}" if f["value"] else "")
             lines += [head, "   " + " · ".join(info), "   " + last]
         if any(f["same"] for f in firms):
-            lines.append("⭐ — արդեն պայմանագիր ունի այս պատվիրատուի հետ")
+            lines.append("⭐ — уже работали с этим заказчиком (скорее всего, о закупке знают)")
     if bidders:
-        lines += ["", "<b>Այս պատվիրատուի նախորդ գնումների մասնակիցներ</b>՝",
+        lines += ["", "<b>Подавали заявки на прошлые закупки этого заказчика</b> (×N — сколько раз):",
                   "; ".join(esc(n) + (f" (×{k})" if k > 1 else "") for n, k in bidders)]
-    lines += [""] + links_lines(c["rid"])
+    lines += ["", f'🔗 <a href="{cft_link(c["rid"])}">Объявление на armeps.am</a> · '
+                  f'📄 <a href="{docs_link(c["rid"])}">Документы</a>']
     return "\n".join(lines)
 
 
