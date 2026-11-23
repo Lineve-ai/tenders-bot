@@ -1473,6 +1473,14 @@ def cmd_test(api, cfg):
             step("Закрытый канал", lambda: telegram_check(dict(cfg, CHAT_ID=cfg["PRIVATE_CHAT"])))
         else:
             report.append("ℹ️ Закрытый канал не задан: итоги с 0–1 заявкой и пометка 🔁 никуда не отправляются")
+        if cfg.get("OWNER_CHAT"):
+            def owner():
+                js = telegram_call(cfg, "getChat", chat_id=cfg["OWNER_CHAT"])
+                if not js.get("ok"):
+                    raise RuntimeError(f"бот не может писать в личный чат: {js.get('description')}")
+                r = js["result"]
+                return f"списки «кто может заинтересоваться» идут лично: {r.get('first_name', '')} @{r.get('username', '')}"
+            step("Личный чат", owner)
     else:
         report.append("❌ Telegram: не найден секрет TELEGRAM_BOT_TOKEN (Settings → Secrets and variables → Actions)")
     def bids_section():

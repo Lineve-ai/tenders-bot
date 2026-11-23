@@ -678,6 +678,8 @@ def fake_get(url, params=None, timeout=None):
     if url.endswith("/getChatMember"): return TgResp({"ok": True, "result": {"status": "administrator", "can_post_messages": True}})
     raise AssertionError(url)
 tb.requests.get = fake_get
+tb.telegram_call = lambda cfg_, method, **d: {"ok": True, "result": {"first_name": "Evelina", "username": "eva_lineve"}}
+assert tb.load_settings({})["OWNER_CHAT"] == open("bot/owner_chat.txt").read().strip()     # номер из файла
 sent.clear()
 PAGES[97] = PAGES[105]; DOCS[97] = DOCS[105]; PAGES[96] = PAGES[105]; DOCS[96] = DOCS[105]
 import contextlib
@@ -685,7 +687,8 @@ buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     ok = tb.cmd_test(tb.Armeps(FakeSession()), cfg)
 print(buf.getvalue())
-assert ok and not sent
+assert ok and not sent, buf.getvalue()[:3000]
+assert "✅ Личный чат: списки «кто может заинтересоваться» идут лично: Evelina @eva_lineve" in buf.getvalue()
 assert "Реестр договоров (кто что поставлял): договоров за 90 дней: 0" in buf.getvalue()
 assert "смета прочитана, лотов: 1" in buf.getvalue() and "ԱՏՈՄԱՅԻՆ ԷԼԵԿՏՐԱԿԱՅԱՆ — ԾԱՌԱՅՈՒԹՅՈՒՆՆԵՐ" in buf.getvalue()
 print("ALL OK")
