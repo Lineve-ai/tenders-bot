@@ -17,6 +17,7 @@ Telegram-бот: закупки товаров на armeps.am с маленьк�
 import datetime as dt
 import html
 import io
+import math
 import os
 import re
 import shutil
@@ -49,6 +50,9 @@ FIRST_RUN_POSTS = 5          # при самом первом запуске о�
 MAX_POSTS_PER_RUN = 20       # не больше стольких постов за один запуск
 RETRY_PAUSES = (5, 20)       # паузы между повторами запроса, секунды
 PENALTY_FORM_LIMIT = 25_000_000   # до этой цены договора обеспечение можно дать заявлением о неустойке (решение 526-Ն)
+CONTRACT_HISTORY_DAYS = 365  # сколько дней реестра договоров держать в памяти (кто что поставлял)
+CONTRACTS_EVERY_HOURS = 6    # как часто подгружать новые договоры
+SUPPLIERS_TOP = 8            # сколько фирм показывать в списке «кто может заинтересоваться»
 SITE_DOWN_ALERT = 6          # после стольких запусков подряд со сбоем сайта запуск помечается неудачным
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
               "Chrome/130.0.0.0 Safari/537.36")
@@ -145,6 +149,10 @@ def db_connect(path=DB_PATH):
         goods INTEGER, single_source INTEGER, state TEXT, deadline TEXT,
         n_bidders INTEGER, bidders TEXT, reported INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE IF NOT EXISTS contracts(
+        id TEXT PRIMARY KEY, tender_code TEXT, authority TEXT, subject TEXT, ptype TEXT,
+        supplier TEXT, tin TEXT, email TEXT, value REAL, saving REAL, signed TEXT, stems TEXT);
+    CREATE TABLE IF NOT EXISTS bidders(rid INTEGER, name TEXT, tin TEXT, PRIMARY KEY(rid, name));
     """)
     return con
 
@@ -422,6 +430,30 @@ class Armeps:
 
     def suppliers(self, tender_id):
         return self.post_json("/public/bid-report/retrieve-suppliers", {"tenderId": tender_id})
+
+    # --- реестр договоров: кто выиграл, что поставляет, за сколько, e-mail фирмы
+    def contracts(self, d_from, d_to, field="dateSigned"):
+        """Договоры, у которых дата подписания (dateSigned) или регистрации (dateSubmitted) в промежутке."""
+        def iso(d):
+            return d.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        f = {"periods": [], "contracts": [], "authorities": [], "suppliers": [], "forms": [],
+             "totalValue": {"min": None, "max": None}, "latestValue": {"min": None, "max": None},
+             "dateSigned": {"min": None, "max": None}, "dateSubmitted": {"min": None, "max": None},
+             "number": None, "procurementSubject": None, "procurementSubjectCode": None,
+             "procurementSubjectObj": None, "year": None}
+        f[field] = {"min": iso(d_from), "max": iso(d_to)}
+        out, page = {}, 0
+        while True:
+            data = self.post_json("/public/contracts/list",
+                                  {"filter": f, "order": {"field": "date_signed", "ascending": False},
+                                   "page": {"index": page, "size": 500}})
+            if data is None:            # сайт вернул {"status": 500, "data": null}
+                raise RuntimeError("сайт ответил ошибкой на запрос реестра договоров")
+            for x in data:
+                out[x.get("id")] = x
+            if len(data) < 500 or page > 40:
+                return list(out.values())
+            page += 1
 
 
 # ---------------------------------------------------------------- parsing
@@ -864,6 +896,10 @@ def store_results(con, api, tenders, report=False):
                "state": t["state"], "deadline": deadline, "n_bidders": len(sup),
                "bidders": " | ".join(norm_text(s.get("supplierName")) for s in sup),
                "title_ru": t.get("titleRu"), "title_en": t.get("titleEn")}
+        for x in sup:
+            if norm_text(x.get("supplierName")):
+                con.execute("INSERT OR IGNORE INTO bidders(rid,name,tin) VALUES(?,?,?)",
+                            (rid, norm_text(x.get("supplierName")), norm_text(x.get("taxpayerId")) or None))
         con.execute("INSERT OR IGNORE INTO results(rid,code,authority,title,norm,goods,single_source,state,deadline,"
                     "n_bidders,bidders,reported) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (rid, row["code"], row["authority"], row["title"], row["norm"], row["goods"],
@@ -983,12 +1019,198 @@ def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
             send_telegram(cfg, format_new_post(c, info, cfg, stats, [], special))
             if prev and cfg["PRIVATE_CHAT"]:
                 send_telegram(cfg, format_new_post(c, info, cfg, stats, prev, special), chat=cfg["PRIVATE_CHAT"])
+            if cfg["PRIVATE_CHAT"]:
+                try:                    # кто может заинтересоваться — только в закрытый канал
+                    sp = suppliers_post(con, c, info, rid)
+                    if sp:
+                        send_telegram(cfg, sp, chat=cfg["PRIVATE_CHAT"])
+                except Exception as e:
+                    log("  список фирм не отправлен:", rid, repr(e)[:150])
             posted, sent = 1, sent + 1
         remember_cft(con, rid, c, min_price, posted)
     if complete and not meta_get(con, "open_list"):
         meta_set(con, "open_list", dt.datetime.now().isoformat())
     log(f"Новые объявления: открытых на сайте {len(ids)}, отправлено {sent}"
         + ("" if complete else " (полный список не открылся, взяты только самые новые)"))
+
+
+# ---------------------------------------------------------------- кто может заинтересоваться закупкой
+# Реестр договоров armeps: по каждому договору — победитель (название, ՀՎՀՀ, e-mail), предмет договора и сумма.
+# Для новой закупки ищем договоры с похожим предметом и показываем фирмы, которые такое уже поставляли.
+# Список уходит только в закрытый канал: это рабочий инструмент хозяйки канала.
+
+STOP_WORDS = ("ձեռքբերում ձեռքբերման կարիքների կարիքներ կարիքի համար ապրանքների ապրանքներ ապրանք "
+              "ծառայությունների ծառայություններ ծառայության մատուցում մատուցման գնում գնման գնումներ հրավեր "
+              "ծածկագրով ծածկագիր ընթացակարգ ընթացակարգով համայնքապետարանի համայնքի աշխատակազմի նախարարության "
+              "պետական քաղաքապետարանի հիմնադրամի կազմակերպության նպատակով իրականացման մասին տարվա թվականի "
+              "տարեկան պահանջվող չափաբաժին չափաբաժիններ այլ տարբեր նաև ինչպես ձեռք բերում բերման "
+              "закупка закупки приобретение нужд для товаров услуг ".split())
+STOP_STEMS = {w[:6] for w in STOP_WORDS}
+WORD_RX = re.compile(r"[^\W\d_]{4,}")
+
+
+def stems_of(text):
+    """Основы слов: первые 6 букв (армянские окончания отбрасываются), без служебных слов."""
+    out = set()
+    for w in WORD_RX.findall((text or "").lower()):
+        st = w[:6]
+        if st not in STOP_STEMS:
+            out.add(st)
+    return out
+
+
+def store_contracts(con, rows):
+    n = 0
+    for x in rows:
+        if not x.get("id") or not (x.get("supplierName") or x.get("supplierTaxpayerId")):
+            continue
+        subject = norm_text(x.get("procurementSubject")) or norm_text(x.get("tenderDescription")) \
+            or norm_text(x.get("tenderTitle"))
+        signed = dt.datetime.fromtimestamp(x["dateSigned"] / 1000).date().isoformat() if x.get("dateSigned") else None
+        value = x.get("contractValueTotal") or x.get("latestValue") or x.get("contractValue")
+        con.execute("INSERT OR REPLACE INTO contracts(id,tender_code,authority,subject,ptype,supplier,tin,email,"
+                    "value,saving,signed,stems) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (x["id"], norm_text(x.get("tenderCode")), norm_authority(x.get("authorityNameHy")), subject,
+                     (x.get("tenderProcurementType") or "").lower(), norm_text(x.get("supplierName")),
+                     norm_text(x.get("supplierTaxpayerId")) or None, norm_text(x.get("supplierEmail")) or None,
+                     value, x.get("contractSaving"), signed, " ".join(sorted(stems_of(subject)))))
+        n += 1
+    con.commit()
+    _CONTRACT_CACHE.clear()
+    return n
+
+
+def job_contracts(con, api, now=None):
+    """Первый раз — реестр договоров за год (кусками по 30 дней), потом раз в несколько часов — новые договоры."""
+    now = now or dt.datetime.now()
+    if not meta_get(con, "contracts_seed"):
+        start, total = now - dt.timedelta(days=CONTRACT_HISTORY_DAYS), 0
+        d = start
+        while d < now:
+            d2 = min(d + dt.timedelta(days=30), now)
+            total += store_contracts(con, api.contracts(d, d2, "dateSigned"))
+            d = d2
+        meta_set(con, "contracts_seed", now.isoformat())
+        meta_set(con, "contracts_at", now.isoformat())
+        log(f"Реестр договоров загружен за {CONTRACT_HISTORY_DAYS} дней: {total} договоров")
+        return
+    last = meta_get(con, "contracts_at")
+    if last and now - dt.datetime.fromisoformat(last) < dt.timedelta(hours=CONTRACTS_EVERY_HOURS):
+        return
+    n = store_contracts(con, api.contracts(now - dt.timedelta(days=3), now, "dateSubmitted"))
+    old = (now - dt.timedelta(days=CONTRACT_HISTORY_DAYS + 30)).date().isoformat()
+    con.execute("DELETE FROM contracts WHERE signed<?", (old,))
+    con.commit()
+    meta_set(con, "contracts_at", now.isoformat())
+    log(f"Реестр договоров: новых и обновлённых {n}")
+
+
+_CONTRACT_CACHE = {}
+
+
+def _contract_index(con):
+    """Все договоры в памяти и частота основ слов (редкие слова важнее частых)."""
+    if not _CONTRACT_CACHE:
+        rows = con.execute("SELECT tin, supplier, email, authority, subject, value, signed, stems, ptype "
+                           "FROM contracts").fetchall()
+        df = {}
+        items = []
+        for r in rows:
+            st = set((r[7] or "").split())
+            for x in st:
+                df[x] = df.get(x, 0) + 1
+            items.append((r, st))
+        _CONTRACT_CACHE.update(items=items, df=df, n=len(rows))
+    return _CONTRACT_CACHE
+
+
+def likely_suppliers(con, authority, texts, services=False, top=SUPPLIERS_TOP):
+    """Фирмы, у которых уже были договоры с похожим предметом. Возвращает список словарей, лучшие первыми."""
+    idx = _contract_index(con)
+    if not idx["n"]:
+        return []
+    want = set()
+    for t in texts:
+        want |= stems_of(t)
+    if not want:
+        return []
+    n, df = idx["n"], idx["df"]
+    idf = {s: math.log(n / df[s]) for s in want if df.get(s)}
+    auth = norm_authority(authority)
+    scored = []
+    for r, st in idx["items"]:
+        shared = want & st
+        if not shared:
+            continue
+        if services != (r[8] == "services"):
+            continue                      # товары ищем среди товаров, услуги — среди услуг
+        score = sum(idf.get(x, 0) for x in shared)
+        if score >= 3.0:                  # совпадение хотя бы по одному не самому частому слову
+            scored.append((score, r))
+    if not scored:
+        return []
+    best = max(x[0] for x in scored)
+    firms = {}
+    for score, r in scored:
+        if score < 0.4 * best:
+            continue
+        tin, supplier, email, c_auth, subject, value, signed, _, _ = r
+        key = tin or supplier
+        f = firms.setdefault(key, {"name": supplier, "tin": tin, "email": email, "n": 0, "score": 0.0,
+                                   "same": False, "signed": "", "subject": "", "value": None})
+        f["n"] += 1
+        f["score"] += score * (1.5 if c_auth == auth else 1.0)
+        f["same"] = f["same"] or c_auth == auth
+        f["email"] = f["email"] or email
+        if (signed or "") >= f["signed"]:
+            f["signed"], f["subject"], f["value"], f["name"] = signed or "", subject, value, supplier
+    return sorted(firms.values(), key=lambda f: (-f["score"], -f["n"]))[:top]
+
+
+def authority_bidders(con, authority, exclude_rid=0, top=10):
+    """Кто подавал заявки на прошлые закупки этого заказчика (из итогов приёма заявок)."""
+    rows = con.execute("SELECT bidders FROM results WHERE authority=? AND rid<>? AND bidders<>''",
+                       (norm_authority(authority), exclude_rid)).fetchall()
+    cnt = {}
+    for (b,) in rows:
+        for name in {norm_text(x) for x in b.split(" | ") if norm_text(x)}:
+            cnt[name] = cnt.get(name, 0) + 1
+    return sorted(cnt.items(), key=lambda x: (-x[1], x[0]))[:top]
+
+
+def format_suppliers_post(c, firms, bidders, services=False):
+    if not firms and not bidders:
+        return None
+    t = post_title(c)
+    t = t if len(t) <= 150 else t[:147] + "…"
+    lines = ["👥 <b>ՈՎ ԿԱՐՈՂ Է ՀԵՏԱՔՐՔՐՎԵԼ</b>", "", f"<b>{esc(c['authority'])}</b>", esc(t),
+             f"Ծածկագիր՝ {esc(c.get('code'))} · վերջնաժամկետ՝ {fmt_date(c.get('deadline'))}"]
+    if firms:
+        what = "ծառայություններ" if services else "ապրանքներ"
+        lines += ["", f"<b>Նման {what} արդեն մատակարարել են</b> (պայմանագրեր, վերջին 12 ամիս)՝"]
+        for i, f in enumerate(firms, 1):
+            head = f"{i}. <b>{esc(f['name'])}</b>" + (f" · ՀՎՀՀ {esc(f['tin'])}" if f["tin"] else "") \
+                + (" ⭐" if f["same"] else "")
+            subj = f["subject"] if len(f["subject"] or "") <= 60 else f["subject"][:57] + "…"
+            info = [esc(f["email"]) if f["email"] else "էլ. հասցե չկա", f"պայմանագրեր՝ {f['n']}"]
+            last = f"վերջինը՝ «{esc(subj)}»" + (f", {amd(round(f['value']))}" if f["value"] else "")
+            lines += [head, "   " + " · ".join(info), "   " + last]
+        if any(f["same"] for f in firms):
+            lines.append("⭐ — արդեն պայմանագիր ունի այս պատվիրատուի հետ")
+    if bidders:
+        lines += ["", "<b>Այս պատվիրատուի նախորդ գնումների մասնակիցներ</b>՝",
+                  "; ".join(esc(n) + (f" (×{k})" if k > 1 else "") for n, k in bidders)]
+    lines += [""] + links_lines(c["rid"])
+    return "\n".join(lines)
+
+
+def suppliers_post(con, c, info, exclude_rid=0):
+    services = ptype_key(c.get("ptype")) == "services"
+    # названия лотов (бывают по-русски, если смета взята из русской версии) + армянское название закупки
+    texts = [l["name"] for l in (info or {}).get("lots", []) if l.get("name")] + [c.get("title_hy") or ""]
+    firms = likely_suppliers(con, c.get("authority"), texts, services)
+    bidders = authority_bidders(con, c.get("authority"), exclude_rid)
+    return format_suppliers_post(c, firms, bidders, services)
 
 
 def cmd_seed(con, api, cfg, accept=None):
@@ -1035,6 +1257,7 @@ def cmd_run(con, api, cfg):
     first_new = con.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 0
     bug, site_down = False, False
     for name, job in (("итоги", lambda: job_results(con, api, cfg)),
+                      ("договоры", lambda: job_contracts(con, api)),
                       ("новые", lambda: job_new(con, api, cfg,
                                                 FIRST_RUN_POSTS if first_new else MAX_POSTS_PER_RUN, first_new))):
         try:
@@ -1152,7 +1375,7 @@ def telegram_check(cfg):
 
 def cmd_test(api, cfg):
     """Проверяет все источники и Telegram. В канал ничего не отправляет."""
-    report, sample = [], None
+    report, sample, read_samples = [], None, []
 
     def step(title, fn):
         try:
@@ -1197,9 +1420,10 @@ def cmd_test(api, cfg):
             if not (info and any(l["price"] is not None for l in info["lots"])):
                 continue
             read += 1
+            read_samples.append((c, info))
             if sample is None or ok:
                 sample = (c, info)
-            if ok or read >= 4:          # лучше показать закупку, которая реально попала бы в канал
+            if (ok and read >= 3) or read >= 6:   # лучше показать закупку, которая реально попала бы в канал
                 break
         if sample is None:
             raise RuntimeError(f"в {tried} последних объявлениях не удалось прочитать смету")
@@ -1222,6 +1446,18 @@ def cmd_test(api, cfg):
         sup = api.suppliers(t[0]["id"])
         return f"закупок товаров за 3 дня: {len(t)}, пример: «{norm_text(t[0]['title'])[:50]}» — заявок {len(sup)}"
     step("Итоги приёма заявок", history)
+
+    registry_db = []
+
+    def registry():
+        now = dt.datetime.now()
+        rows = api.contracts(now - dt.timedelta(days=90), now)
+        tmp = db_connect(":memory:")
+        store_contracts(tmp, rows)
+        registry_db.append(tmp)
+        with_email = sum(1 for x in rows if x.get("supplierEmail"))
+        return f"договоров за 90 дней: {len(rows)}, у победителя указан e-mail: {with_email}"
+    step("Реестр договоров (кто что поставлял)", registry)
 
     def special():
         if not cfg["ALWAYS_SHOW"]:
@@ -1256,6 +1492,14 @@ def cmd_test(api, cfg):
         return re.sub(r"<[^>]+>", "", html.unescape(format_new_post(c, info, cfg, None, [], c.get("special", False))))
     if sample:
         text += "\n\n### Так будет выглядеть пост\n\n```\n" + plain(*sample) + "\n```\n"
+    if read_samples and registry_db:
+        text += "\n\n### Так будет выглядеть список фирм в «Տենդեր PRO» (по договорам за 90 дней)\n"
+        for c, info in read_samples[:3]:
+            sp = suppliers_post(registry_db[0], c, info)
+            lots = "; ".join(l["name"][:40] for l in info["lots"][:4])
+            text += f"\n«{c['title_ru'][:70]}» (лоты: {lots})\n\n```\n" + \
+                (re.sub(r"<[^>]+>", "", html.unescape(sp)) if sp else "похожих договоров не нашлось — список не отправляется") \
+                + "\n```\n"
     if special_sample:
         text += "\n\n### Так будет выглядеть пост атомной станции (пример на уже закрытой закупке)\n\n```\n" + \
             plain(*special_sample[0]) + "\n```\n"

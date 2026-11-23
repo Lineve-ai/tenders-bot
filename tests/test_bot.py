@@ -149,6 +149,8 @@ class Resp:
     def json(self): return self._js
 
 
+CONTRACTS = []                 # реестр договоров (по умолчанию пустой)
+
 class FakeSession:
     def __init__(self): self.headers = {}; self.calls = []
     def get(self, url, params=None, timeout=None):
@@ -173,6 +175,9 @@ class FakeSession:
             return Resp(QUICK)
         if url.endswith("/list-tender"): return Resp(js={"status": 0, "data": BID})
         if url.endswith("/retrieve-suppliers"): return Resp(js={"status": 0, "data": SUP[json["tenderId"]]})
+        if url.endswith("/public/contracts/list"):
+            assert json["filter"]["dateSigned"]["min"] or json["filter"]["dateSubmitted"]["min"]
+            return Resp(js={"status": 0, "data": CONTRACTS if json["page"]["index"] == 0 else []})
         if url.endswith("/count"): return Resp(js={"status": 0, "data": 1967})
         raise AssertionError(url)
 
@@ -549,6 +554,84 @@ db3 = tempfile.mktemp(suffix=".db"); con3 = tb.db_connect(db3)
 assert len(tb.store_results(con3, tb.Armeps(FakeSession()), many)) == 30
 assert con3.execute("SELECT COUNT(*), SUM(n_bidders) FROM results").fetchone() == (30, 30)
 
+# --- кто может заинтересоваться: реестр договоров -> список фирм в закрытый канал
+assert tb.stems_of("Գրատախտակների ձեռքբերում, 120x240") == {"գրատախ"}
+def ctr(i, sup, tin, subj, auth, kind="GOODS", email=None, val=100000.0, day=10):
+    return {"id": f"c{i}", "tenderCode": f"K-{i}", "authorityNameHy": auth, "procurementSubject": subj,
+            "tenderProcurementType": kind, "supplierName": sup, "supplierTaxpayerId": tin, "supplierEmail": email,
+            "contractValueTotal": val, "contractSaving": 0, "dateSigned": ms(dt.datetime(2026, 10, day))}
+rows = [ctr(1, "Ա ՍՊԸ", "111", "Մարկերային գրատախտակ", "Ա դպրոց", email="a@x.am", day=1),
+        ctr(2, "Ա ՍՊԸ", "111", "գրատախտակներ", "Բ դպրոց", day=5),
+        ctr(3, "Բ ՍՊԸ", "222", "գրատախտակ", "«Գ դպրոց»", email="b@x.am", val=55000.4),
+        ctr(4, "Գ ՍՊԸ", "333", "Համակարգչային սարքավորումներ", "Ա դպրոց"),
+        ctr(5, "Դ ՍՊԸ", "444", "գրատախտակի վերանորոգում", "Ա դպրոց", kind="SERVICES")] + \
+       [ctr(100 + i, f"Թ{i} ՍՊԸ", f"9{i}", "Թուղթ A4 գրասենյակային", "Ե դպրոց") for i in range(150)]
+dbc = tempfile.mktemp(suffix=".db"); conc = tb.db_connect(dbc)
+assert tb.store_contracts(conc, rows + [{"id": "bad"}]) == 155
+assert conc.execute("SELECT authority, tin, email, signed FROM contracts WHERE id='c3'").fetchone() == ("Գ ԴՊՐՈՑ", "222", "b@x.am", "2026-10-10")
+firms = tb.likely_suppliers(conc, "Գ դպրոց", ["Գրատախտակ մարկերային, 120x240"])
+names = [f["name"] for f in firms]
+assert names[:2] in (["Ա ՍՊԸ", "Բ ՍՊԸ"], ["Բ ՍՊԸ", "Ա ՍՊԸ"]) and len(names) == 2, firms        # не компьютеры, не услуги, не бумага
+a = next(f for f in firms if f["name"] == "Ա ՍՊԸ"); b = next(f for f in firms if f["name"] == "Բ ՍՊԸ")
+assert a["n"] == 2 and a["email"] == "a@x.am" and a["subject"] == "գրատախտակներ" and not a["same"] and b["same"]
+assert [f["name"] for f in tb.likely_suppliers(conc, "x", ["Գրատախտակի նորոգում"], services=True)] == ["Դ ՍՊԸ"]
+assert tb.likely_suppliers(conc, "x", ["ձեռքբերում"]) == [] and tb.likely_suppliers(conc, "x", ["Աթոռներ"]) == []
+conc.execute("INSERT INTO results(rid,code,authority,title,norm,goods,single_source,state,deadline,n_bidders,bidders,reported) "
+             "VALUES(1,'C',?, 't','t',1,0,'COMPLETED','2026-10-01',2,'Ա ՍՊԸ | Զ ԱՁ',1)", (tb.norm_authority("Գ դպրոց"),))
+conc.execute("INSERT INTO results(rid,code,authority,title,norm,goods,single_source,state,deadline,n_bidders,bidders,reported) "
+             "VALUES(2,'C',?, 't','t',1,0,'COMPLETED','2026-10-02',1,'Զ ԱՁ',1)", (tb.norm_authority("Գ դպրոց"),))
+assert tb.authority_bidders(conc, "«Գ դպրոց»") == [("Զ ԱՁ", 2), ("Ա ՍՊԸ", 1)]
+cc = {"rid": 77, "authority": "Գ դպրոց", "title_hy": "Գրատախտակների ձեռքբերում", "code": "Գ-ԳՀԱՊՁԲ-26/1",
+      "deadline": "2026-12-01T10:00:00", "ptype": "Supplies"}
+sp = tb.suppliers_post(conc, cc, {"lots": [{"n": 1, "name": "Գրատախտակ մարկերային", "price": 90000}]})
+print(sp, "\n" + "-" * 60)
+assert sp.startswith("👥 <b>ՈՎ ԿԱՐՈՂ Է ՀԵՏԱՔՐՔՐՎԵԼ</b>") and "ՀՎՀՀ 111" in sp and "a@x.am" in sp and "պայմանագրեր՝ 2" in sp
+assert "Բ ՍՊԸ</b> · ՀՎՀՀ 222 ⭐" in sp and "55 000" in sp and "Զ ԱՁ (×2); Ա ՍՊԸ" in sp and "resourceId=77" in sp
+assert "Թ1 ՍՊԸ" not in sp and "Գ ՍՊԸ" not in sp
+assert tb.format_suppliers_post(cc, [], []) is None
+# в закрытый канал при новой закупке (если есть что показать); в открытый — ничего лишнего
+LIST75 = "".join(ROW.format(rid=r) for r in [101])
+db6 = tempfile.mktemp(suffix=".db"); con6 = tb.db_connect(db6); tb.meta_set(con6, "open_list", "1")
+orig_sp = tb.suppliers_post
+tb.suppliers_post = lambda con, c, info, rid=0: "👥 test " + str(c["rid"])
+n, pn = len(sent), len(private)
+tb.job_new(con6, tb.Armeps(FakeSession()), cfg)
+assert len(sent) == n + 1 and private[pn:] == ["👥 test 101"], private[pn:]
+tb.suppliers_post = lambda con, c, info, rid=0: 1 / 0          # ошибка в списке не мешает посту
+db7 = tempfile.mktemp(suffix=".db"); con7 = tb.db_connect(db7); tb.meta_set(con7, "open_list", "1")
+n = len(sent); tb.job_new(con7, tb.Armeps(FakeSession()), cfg); assert len(sent) == n + 1
+assert con7.execute("SELECT posted FROM cft WHERE rid=101").fetchone() == (1,)
+tb.suppliers_post = orig_sp
+# загрузка реестра: первый раз за год кусками, потом не чаще раза в 6 часов — новые по дате регистрации
+class RegApi:
+    def __init__(self): self.calls = []
+    def contracts(self, a, b, field="dateSigned"): self.calls.append((a, b, field)); return rows[:2]
+ra, t0 = RegApi(), dt.datetime(2026, 11, 23, 12)
+db8 = tempfile.mktemp(suffix=".db"); con8 = tb.db_connect(db8)
+tb.job_contracts(con8, ra, t0)
+assert len(ra.calls) == 13 and all(f == "dateSigned" for _, _, f in ra.calls) and ra.calls[-1][1] == t0
+assert ra.calls[0][0] == t0 - dt.timedelta(days=365) and con8.execute("SELECT COUNT(*) FROM contracts").fetchone()[0] == 2
+tb.job_contracts(con8, ra, t0 + dt.timedelta(hours=2)); assert len(ra.calls) == 13
+tb.job_contracts(con8, ra, t0 + dt.timedelta(hours=7)); assert len(ra.calls) == 14 and ra.calls[-1][2] == "dateSubmitted"
+# реестр через «сайт»: склейка страниц, ошибка сайта = сбой сайта
+CONTRACTS[:] = rows[:3]
+got = tb.Armeps(FakeSession()).contracts(t0 - dt.timedelta(days=30), t0)
+assert [x["id"] for x in got] == ["c1", "c2", "c3"]
+class Err500(FakeSession):
+    def post(self, url, json=None, data=None, timeout=None):
+        return Resp(js={"status": 500, "data": None}) if "contracts" in url else super().post(url, json, data, timeout)
+try:
+    tb.Armeps(Err500()).contracts(t0 - dt.timedelta(days=30), t0); raise AssertionError("нет ошибки")
+except RuntimeError as e:
+    assert tb.is_site_outage(e), e
+CONTRACTS[:] = []
+# в истории участников теперь сохраняется ՀՎՀՀ
+SUP["tin"] = [{"supplierName": "Ժ ՍՊԸ", "taxpayerId": "0555"}]
+db9 = tempfile.mktemp(suffix=".db"); con9 = tb.db_connect(db9)
+tb.store_results(con9, tb.Armeps(FakeSession()), [dict(BID[2], id="tin", armepsId=4242)])
+assert con9.execute("SELECT name, tin FROM bidders WHERE rid=4242").fetchall() == [("Ժ ՍՊԸ", "0555")]
+sent.clear()
+
 # --- тестовый запуск: отчёт, в канал ничего не уходит
 class TgResp:
     def __init__(self, js): self._js = js
@@ -567,5 +650,6 @@ with contextlib.redirect_stdout(buf):
     ok = tb.cmd_test(tb.Armeps(FakeSession()), cfg)
 print(buf.getvalue())
 assert ok and not sent
+assert "Реестр договоров (кто что поставлял): договоров за 90 дней: 0" in buf.getvalue()
 assert "смета прочитана, лотов: 1" in buf.getvalue() and "ԱՏՈՄԱՅԻՆ ԷԼԵԿՏՐԱԿԱՅԱՆ — ԾԱՌԱՅՈՒԹՅՈՒՆՆԵՐ" in buf.getvalue()
 print("ALL OK")
