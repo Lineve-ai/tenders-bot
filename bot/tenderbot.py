@@ -88,6 +88,7 @@ def load_settings(env=None):
         "EXCLUDE_AUTHORITY": get("EXCLUDE_AUTHORITY", DEFAULT_EXCLUDE_AUTHORITY),
     }
     cfg["PRIVATE_CHAT"] = private_chat(env)
+    cfg["OWNER_CHAT"] = owner_chat(env)
     if cfg["CHAT_ID"] and not cfg["CHAT_ID"].startswith(("@", "-")) and not cfg["CHAT_ID"].isdigit():
         cfg["CHAT_ID"] = "@" + cfg["CHAT_ID"].replace("https://t.me/", "").replace("t.me/", "")
     cfg["MAX_LOT_PRICE"] = int(re.sub(r"\D", "", cfg["MAX_LOT_PRICE"]) or 6000000)
@@ -113,6 +114,20 @@ def private_chat(env):
         return ""
     if not v:
         f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "private_channel.txt")
+        if os.path.exists(f):
+            v = open(f, encoding="utf-8").read().strip()
+    return v
+
+
+def owner_chat(env):
+    """Личный чат хозяйки канала с ботом: переменная OWNER_CHAT или файл bot/owner_chat.txt.
+    Туда уходят списки «кто может заинтересоваться» (рабочий инструмент, не для подписчиков PRO).
+    Если не задан — списки идут в закрытый канал, как раньше."""
+    v = (env.get("OWNER_CHAT") or "").strip()
+    if v in ("-", "no", "нет"):
+        return ""
+    if not v:
+        f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "owner_chat.txt")
         if os.path.exists(f):
             v = open(f, encoding="utf-8").read().strip()
     return v
@@ -1080,11 +1095,12 @@ def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
             send_telegram(cfg, format_new_post(c, info, cfg, stats, [], special))
             if prev and cfg["PRIVATE_CHAT"]:
                 send_telegram(cfg, format_new_post(c, info, cfg, stats, prev, special), chat=cfg["PRIVATE_CHAT"])
-            if cfg["PRIVATE_CHAT"]:
-                try:                    # кто может заинтересоваться — только в закрытый канал
+            to = cfg.get("OWNER_CHAT") or cfg["PRIVATE_CHAT"]
+            if to:
+                try:                    # кто может заинтересоваться — лично хозяйке (или в закрытый канал)
                     sp = suppliers_post(con, c, info, rid)
                     if sp:
-                        send_telegram(cfg, sp, chat=cfg["PRIVATE_CHAT"])
+                        send_telegram(cfg, sp, chat=to)
                 except Exception as e:
                     log("  список фирм не отправлен:", rid, repr(e)[:150])
             posted, sent = 1, sent + 1
@@ -1715,16 +1731,21 @@ def cmd_find_channels(cfg):
     hook = telegram_call(cfg, "getWebhookInfo")
     if (hook.get("result") or {}).get("url"):
         sys.exit("У бота настроен webhook — поиск каналов через getUpdates невозможен.")
-    up = telegram_call(cfg, "getUpdates", allowed_updates='["my_chat_member","channel_post"]')
-    found = {}
+    up = telegram_call(cfg, "getUpdates", allowed_updates='["my_chat_member","channel_post","message"]')
+    found, people = {}, {}
     for u in up.get("result") or []:
-        for key in ("my_chat_member", "channel_post"):
+        for key in ("my_chat_member", "channel_post", "message"):
             chat = (u.get(key) or {}).get("chat") or {}
+            if chat.get("type") == "private":       # кто нажал «Старт» в личном чате с ботом
+                people[chat["id"]] = (" ".join(x for x in (chat.get("first_name"), chat.get("last_name")) if x),
+                                      chat.get("username", ""))
             if chat.get("type") == "channel":
                 status = ((u.get(key) or {}).get("new_chat_member") or {}).get("status", "")
                 found[chat["id"]] = (chat.get("title", ""), chat.get("username", ""), status or found.get(chat["id"], ("", "", ""))[2])
     report = [f"Канал: {t} | id: {cid} | " + (f"@{un}" if un else "закрытый") + (f" | бот: {st}" if st else "")
               for cid, (t, un, st) in found.items()] or ["Каналов не найдено: добавьте бота в канал и напишите там любое сообщение"]
+    report += [f"Личный чат: {n} | id: {cid} | " + (f"@{un}" if un else "без имени пользователя")
+               for cid, (n, un) in people.items()]
     _summary("Каналы бота", report)
 
 

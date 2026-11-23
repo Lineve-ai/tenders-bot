@@ -625,6 +625,14 @@ tb.suppliers_post = lambda con, c, info, rid=0: "👥 test " + str(c["rid"])
 n, pn = len(sent), len(private)
 tb.job_new(con6, tb.Armeps(FakeSession()), cfg)
 assert len(sent) == n + 1 and private[pn:] == ["👥 test 101"], private[pn:]
+# если задан личный чат хозяйки — список идёт туда, а не в закрытый канал
+chats = []; orig_send = tb.send_telegram
+tb.send_telegram = lambda cfg_, text, session=None, chat=None: chats.append(chat)
+db6b = tempfile.mktemp(suffix=".db"); con6b = tb.db_connect(db6b); tb.meta_set(con6b, "open_list", "1")
+tb.job_new(con6b, tb.Armeps(FakeSession()), dict(cfg, OWNER_CHAT="555"))
+assert chats == [None, "555"], chats
+tb.send_telegram = orig_send
+assert tb.load_settings({"OWNER_CHAT": "777"})["OWNER_CHAT"] == "777" and tb.load_settings({"OWNER_CHAT": "-"})["OWNER_CHAT"] == ""
 tb.suppliers_post = lambda con, c, info, rid=0: 1 / 0          # ошибка в списке не мешает посту
 db7 = tempfile.mktemp(suffix=".db"); con7 = tb.db_connect(db7); tb.meta_set(con7, "open_list", "1")
 n = len(sent); tb.job_new(con7, tb.Armeps(FakeSession()), cfg); assert len(sent) == n + 1
