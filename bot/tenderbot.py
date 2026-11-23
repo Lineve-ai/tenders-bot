@@ -1104,7 +1104,7 @@ STOP_WORDS = ("ձեռքբերում ձեռքբերման կարիքների կա
               "ծառայությունների ծառայություններ ծառայության մատուցում մատուցման գնում գնման գնումներ հրավեր "
               "ծածկագրով ծածկագիր ընթացակարգ ընթացակարգով համայնքապետարանի համայնքի աշխատակազմի նախարարության "
               "պետական քաղաքապետարանի հիմնադրամի կազմակերպության նպատակով իրականացման մասին տարվա թվականի "
-              "տարեկան պահանջվող չափաբաժին չափաբաժիններ այլ տարբեր նաև ինչպես ձեռք բերում բերման "
+              "տարեկան պահանջվող չափաբաժին չափաբաժիններ այլ տարբեր նաև ինչպես ձեռք բերում բերման հայտարարություն հայտարարությունև "
               "закупка закупки приобретение нужд для товаров услуг ".split())
 STOP_STEMS = {w[:6] for w in STOP_WORDS}
 WORD_RX = re.compile(r"[^\W\d_]{4,}")
@@ -1133,7 +1133,8 @@ def store_contracts(con, rows):
                     "value,saving,signed,stems) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (x["id"], norm_text(x.get("tenderCode")), norm_authority(x.get("authorityNameHy")), subject,
                      (x.get("tenderProcurementType") or "").lower(), norm_text(x.get("supplierName")),
-                     norm_text(x.get("supplierTaxpayerId")) or None, norm_text(x.get("supplierEmail")) or None,
+                     norm_text(x.get("supplierTaxpayerId")) or None,
+                     norm_text(x.get("supplierEmail")) if "@" in (x.get("supplierEmail") or "") else None,
                      value, x.get("contractSaving"), signed, " ".join(sorted(stems_of(subject)))))
         n += 1
     con.commit()

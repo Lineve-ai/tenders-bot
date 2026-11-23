@@ -599,6 +599,8 @@ assert names[:2] in (["Ա ՍՊԸ", "Բ ՍՊԸ"], ["Բ ՍՊԸ", "Ա ՍՊԸ"]) and
 a = next(f for f in firms if f["name"] == "Ա ՍՊԸ"); b = next(f for f in firms if f["name"] == "Բ ՍՊԸ")
 assert a["n"] == 2 and a["email"] == "a@x.am" and a["subject"] == "գրատախտակներ" and not a["same"] and b["same"]
 assert [f["name"] for f in tb.likely_suppliers(conc, "x", ["Գրատախտակի նորոգում"], services=True)] == ["Դ ՍՊԸ"]
+assert tb.store_contracts(tempfile and tb.db_connect(":memory:"), [ctr(9, "Ե ՍՊԸ", "5", "x", "y", email="-")]) == 1
+assert tb.stems_of("լվացման ծառայություններրի ձեռքբերման հայտարարությունև հրավեր") == {"լվացմա", "ծառայո"} - tb.STOP_STEMS
 assert tb.likely_suppliers(conc, "x", ["ձեռքբերում"]) == [] and tb.likely_suppliers(conc, "x", ["Աթոռներ"]) == []
 conc.execute("INSERT INTO results(rid,code,authority,title,norm,goods,single_source,state,deadline,n_bidders,bidders,reported) "
              "VALUES(1,'C',?, 't','t',1,0,'COMPLETED','2026-10-01',2,'Ա ՍՊԸ | Զ ԱՁ',1)", (tb.norm_authority("Գ դպրոց"),))
