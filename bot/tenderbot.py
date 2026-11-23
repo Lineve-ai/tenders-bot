@@ -16,6 +16,7 @@ Telegram-бот: закупки товаров на armeps.am с маленьк�
 """
 import datetime as dt
 import html
+import json
 import io
 import math
 import os
@@ -175,6 +176,11 @@ def db_connect(path=DB_PATH):
         auction_at TEXT, min_lot_price INTEGER, posted INTEGER DEFAULT 0, seen_at TEXT);
     CREATE TABLE IF NOT EXISTS bidders(rid INTEGER, name TEXT, tin TEXT, PRIMARY KEY(rid, name));
     """)
+    for col in ("lots TEXT", "lots_count INTEGER", "reported INTEGER DEFAULT 0"):   # добавлено 24.11.2026
+        try:
+            con.execute(f"ALTER TABLE auctions ADD COLUMN {col}")
+        except sqlite3.OperationalError:
+            pass
     return con
 
 
@@ -1190,7 +1196,25 @@ def parse_auction_details(h):
             "published": auction_time(between("Հրապարակման ժամանակ", "Հայտերի")),
             "deadline": auction_time(between("Հայտերի ընդունման վերջնաժամկետ", "Հակադարձ")),
             "auction_at": auction_time(between("Հակադարձ աճուրդ", r"(?:Դուք|Կարգավիճակ)")),
-            "status": between("Կարգավիճակ", r"(?:Հրավեր|Գնառաջարկներ|Ⓒ|$)"), "lots": lots}
+            "status": between("Կարգավիճակ", r"(?:Հրավեր|Գնառաջարկներ|Ⓒ|$)"), "lots": lots,
+            "bids": parse_auction_bids(h)}
+
+
+def parse_auction_bids(h):
+    """Таблица заявок (видна после срока заявок, кроме времени перед аукционом и самого аукциона):
+    лот, место, участник, …, статус участника («Մերժված» — отклонён). None — таблицы нет."""
+    if "Զբաղեցրած տեղ" not in h:
+        return None
+    out = []
+    for tr in re.split(r"<tr[^>]*>", h[h.find("Զբաղեցրած տեղ"):])[1:]:
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)
+        if len(cells) < 4 or not re.fullmatch(r"\s*\d+\s*", strip_tags(cells[0])):
+            continue
+        name = re.search(r"<a[^>]*>(.*?)</a>", cells[2], re.S)
+        status = norm_text(html.unescape(strip_tags(cells[-1])))
+        out.append({"lot": int(strip_tags(cells[0])), "name": norm_text(html.unescape(strip_tags(name.group(1) if name else cells[2]))),
+                    "rejected": "Մերժված" in status})
+    return out
 
 
 def auction_invitation_info(data):
@@ -1272,12 +1296,14 @@ def format_auction_post(a, info, cfg, stats):
     return "\n".join(lines)
 
 
-def remember_auction(con, tid, a=None, min_price=None, posted=0):
+def remember_auction(con, tid, a=None, min_price=None, posted=0, lots=None, lots_count=None):
     a = a or {}
-    con.execute("INSERT OR IGNORE INTO auctions(tid,code,authority,title,ptype,deadline,auction_at,min_lot_price,posted,seen_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+    lots_json = json.dumps([{"n": l["n"], "name": l.get("name") or "", "price": l.get("price")} for l in lots],
+                           ensure_ascii=False) if lots else None
+    con.execute("INSERT OR IGNORE INTO auctions(tid,code,authority,title,ptype,deadline,auction_at,min_lot_price,posted,seen_at,"
+                "lots,lots_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (tid, a.get("code"), a.get("authority"), a.get("title"), a.get("ptype"), a.get("deadline"),
-                 a.get("auction_at"), min_price, posted, dt.datetime.now().isoformat()))
+                 a.get("auction_at"), min_price, posted, dt.datetime.now().isoformat(), lots_json, lots_count))
     con.commit()
 
 
@@ -1318,8 +1344,81 @@ def job_auctions(con, api, cfg, limit=AUCTION_POSTS_PER_RUN, now=None):
                 except Exception as e:
                     log("  список фирм не отправлен:", r["tid"], repr(e)[:150])
             posted, sent = 1, sent + 1
-        remember_auction(con, r["tid"], a, min_price, posted)
+        remember_auction(con, r["tid"], a, min_price, posted, (info or {}).get("lots"), r.get("lots_count"))
     log(f"Электронные аукционы: открытых {len(rows)}, отправлено {sent}")
+
+
+AUCTION_RESULT_DAYS = 14     # сколько дней после срока заявок ждать, пока таблица заявок станет видна
+
+
+def job_auction_results(con, api, cfg, now=None):
+    """Итоги аукционов, вышедших в канал: лоты с 0–1 заявкой — в «Տենդեր PRO».
+    Отклонённые заявки («Մերժված») не считаются."""
+    now = now or dt.datetime.now()
+    rows = con.execute("SELECT tid, code, authority, title, ptype, deadline, auction_at, lots, lots_count FROM auctions "
+                       "WHERE posted=1 AND reported=0 AND deadline<? AND deadline>?",
+                       ((now - dt.timedelta(minutes=30)).isoformat(timespec="seconds"),
+                        (now - dt.timedelta(days=AUCTION_RESULT_DAYS)).isoformat(timespec="seconds"))).fetchall()
+    sent = 0
+    for tid, code, authority, title, ptype, deadline, auction_at, lots_json, lots_count in rows:
+        try:
+            d = api.auction_details(tid)
+        except Exception as e:
+            log("  итоги аукциона не прочитаны, попробую позже:", tid, repr(e)[:120])
+            continue
+        failed = d["status"] == "Չկայացած"
+        if d["status"] == "Չեղարկված" or not cfg["PRIVATE_CHAT"]:
+            con.execute("UPDATE auctions SET reported=2 WHERE tid=?", (tid,))
+            continue
+        if not failed and d["bids"] is None:
+            continue                         # таблица заявок скрыта (перед аукционом или во время) — позже
+        lots = json.loads(lots_json) if lots_json else [{"n": n, "name": "", "price": None} for n in range(1, (lots_count or 0) + 1)]
+        lots = [l for l in lots if l["price"] is None or l["price"] <= cfg["MAX_LOT_PRICE"]] or lots
+        bids = d["bids"] or []
+        for l in lots:
+            l["valid"] = [b["name"] for b in bids if b["lot"] == l["n"] and not b["rejected"]]
+            l["rejected"] = sum(1 for b in bids if b["lot"] == l["n"] and b["rejected"])
+        few = [l for l in lots if len(l["valid"]) <= 1]
+        if few:
+            a = {"tid": tid, "code": code, "authority": authority, "title": title, "deadline": deadline,
+                 "auction_at": d.get("auction_at") or auction_at}
+            stats = authority_stats(con, authority, goods_only=ptype_key(ptype) == "goods")
+            send_telegram(cfg, format_auction_result_post(a, few, len(lots) - len(few), failed, stats),
+                          chat=cfg["PRIVATE_CHAT"])
+            sent += 1
+        con.execute("UPDATE auctions SET reported=1 WHERE tid=?", (tid,))
+        con.commit()
+    con.commit()
+    log(f"Итоги аукционов: проверено {len(rows)}, отправлено {sent}")
+
+
+def format_auction_result_post(a, few, others, failed, stats):
+    if failed or all(not l["valid"] for l in few) and not others:
+        head = ("📭 <b>ԷԼԵԿՏՐՈՆԱՅԻՆ ԱՃՈՒՐԴԸ ՉԻ ԿԱՅԱՑԵԼ</b>" if failed else "📭 <b>ԷԼԵԿՏՐՈՆԱՅԻՆ ԱՃՈՒՐԴ՝ ՀԱՅՏԵՐ ՉԵՆ ՆԵՐԿԱՅԱՑՎԵԼ</b>") + \
+            " — մեծ հավանականությամբ կհայտարարվի կրկին"
+    else:
+        head = "🔨 <b>ԷԼԵԿՏՐՈՆԱՅԻՆ ԱՃՈՒՐԴ՝ ՉԱՓԱԲԱԺԻՆՆԵՐ 0–1 ՀԱՅՏՈՎ</b>"
+    lines = [head, "", f"<b>{esc(a['authority'])}</b>", esc(a["title"]), f"Ծածկագիր՝ {esc(a['code'])}",
+             f"Դիմումների ընդունումն ավարտվել է՝ {fmt_date(a['deadline'])}"]
+    if a.get("auction_at") and not failed:
+        lines.append(f"Աճուրդ՝ {fmt_date(a['auction_at'])}")
+    lines += ["", "Չափաբաժիններ 0–1 հայտով՝"]
+    for l in few[:15]:
+        name = f" {esc(shorten(l['name'], 70))}" if l.get("name") else ""
+        price = f" ({amd(l['price'])})" if l.get("price") else ""
+        who = "հայտ չկա" if not l["valid"] else f"1 հայտ՝ {esc(l['valid'][0])}"
+        rej = f" (ևս {l['rejected']}՝ մերժված)" if l["rejected"] else ""
+        lines.append(f"• {l['n']}.{name}{price} — {who}{rej}")
+    if len(few) > 15:
+        lines.append(f"…և ևս {len(few) - 15}")
+    if others:
+        lines.append(f"Մնացած {others} չափաբաժնում՝ 2 և ավելի հայտ")
+    hist = history_lines(stats, [])
+    if hist:
+        lines += [""] + [esc(x) for x in hist]
+    lines += ["", f'🔗 <a href="{auction_link(a["tid"])}">Աճուրդը eauction.armeps.am-ում</a>',
+              f'📄 <a href="{auction_zip_link(a["tid"])}">Հրավերը (zip)</a>']
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- кто может заинтересоваться закупкой
@@ -1555,6 +1654,7 @@ def cmd_run(con, api, cfg):
     for name, job in (("итоги", lambda: job_results(con, api, cfg)),
                       ("договоры", lambda: job_contracts(con, api)),
                       ("аукционы", lambda: job_auctions(con, api, cfg)),
+                      ("итоги аукционов", lambda: job_auction_results(con, api, cfg)),
                       ("новые", lambda: job_new(con, api, cfg,
                                                 FIRST_RUN_POSTS if first_new else MAX_POSTS_PER_RUN, first_new))):
         try:
@@ -1591,25 +1691,33 @@ def build_weekly_digest(con, cfg, now=None, top=5):
     rows = con.execute("SELECT rid, authority, title_hy, title_ru, deadline, min_lot_price FROM cft "
                        "WHERE posted=1 AND deadline>? AND seen_at>=?",
                        (now.isoformat(), (now - dt.timedelta(days=7)).isoformat())).fetchall()
+    rows = [r + (False,) for r in rows] + [r + (True,) for r in con.execute(
+        "SELECT tid, authority, title, NULL, deadline, min_lot_price FROM auctions "
+        "WHERE posted=1 AND deadline>? AND seen_at>=?",
+        (now.isoformat(), (now - dt.timedelta(days=7)).isoformat())).fetchall()]
     items = []
-    for rid, authority, t_hy, t_ru, deadline, price in rows:
+    for rid, authority, t_hy, t_ru, deadline, price, auction in rows:
         st = authority_stats(con, authority, goods_only=False)
         if st and st["count"] >= 3:
-            items.append((st["avg"], -st["low"], rid, authority, t_hy or t_ru or "", deadline, price, st))
+            items.append((st["avg"], -st["low"], rid, authority, t_hy or t_ru or "", deadline, price, st, auction))
     items.sort(key=lambda x: (x[0], x[1], x[5] or ""))
     items = items[:top]
     if len(items) < 3:
         return None
     lines = ["📋 <b>ՇԱԲԱԹՎԱ ԸՆՏՐԱՆԻ</b>", "",
              f"Այս շաբաթվա {len(items)} գնումները, որտեղ պատվիրատուի մոտ սովորաբար ամենաքիչ մասնակիցներն են լինում՝", ""]
-    for i, (avg, _, rid, authority, title, deadline, price, st) in enumerate(items, 1):
+    for i, (avg, _, rid, authority, title, deadline, price, st, auction) in enumerate(items, 1):
         t = title if len(title) <= 110 else title[:107] + "…"
         lines.append(f"{i}. <b>{esc(authority)}</b>")
         lines.append(esc(t))
         extra = f" · ամենաէժան չափաբաժին՝ {amd(price)}" if price else ""
         lines.append(f"Միջինում {avg:.1f} մասնակից ({competition_label(avg, st['count'])}) · "
                      f"վերջնաժամկետ՝ {fmt_date(deadline)[:10]}{extra}")
-        lines.append(f'🔗 <a href="{cft_link(rid)}">Հայտարարությունը</a> · 📄 <a href="{docs_link(rid)}">Փաստաթղթերը</a>')
+        if auction:
+            lines.append(f'🔨 Էլեկտրոնային աճուրդ · 🔗 <a href="{auction_link(rid)}">Աճուրդը</a> · '
+                         f'📄 <a href="{auction_zip_link(rid)}">Հրավերը</a>')
+        else:
+            lines.append(f'🔗 <a href="{cft_link(rid)}">Հայտարարությունը</a> · 📄 <a href="{docs_link(rid)}">Փաստաթղթերը</a>')
         lines.append("")
     lines.append("Օգնություն փաստաթղթերի և գնման ընտրության հարցում՝ @eva_lineve")
     return "\n".join(lines)

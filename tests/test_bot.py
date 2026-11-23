@@ -590,6 +590,10 @@ post = tb.format_new_post(cs, infos, cfg, None, [])
 assert "Գինը՝ <b>992 000 դրամ</b>" in post and "Չափաբաժիններ" not in post and "ոռոգմա " not in post and "լիցենզիա, մասնագիտական" in post, post
 
 # --- электронные аукционы (eauction.armeps.am)
+def json_lots(con, tid):
+    import json
+    return [(l["n"], l["price"]) for l in json.loads(con.execute("SELECT lots FROM auctions WHERE tid=?", (tid,)).fetchone()[0])]
+
 def zip_of(files):
     b = io.BytesIO()
     with zipfile.ZipFile(b, "w") as z:
@@ -649,6 +653,53 @@ assert cona.execute("SELECT COUNT(*) FROM auctions").fetchone()[0] == 5         
 assert any("Аукцион на eauction.armeps.am" in x for x in private) or not private
 tb.job_auctions(cona, tb.Armeps(FakeSession()), cfg)
 assert len(sent) == 2                                             # второй запуск — ничего нового
+assert json_lots(cona, 901) == [(1, 1815000), (2, 1815000), (3, 9000000)]
+
+# итоги аукционов: лоты с 0–1 действительной заявкой — в «Տենդեր PRO»
+def bids_table(rows):
+    return ('<h3>Գնառաջարկներ</h3><table class="tb"><thead><tr><td>Չափաբաժնի համար</td><td>Զբաղեցրած տեղ</td>'
+            '<td>Ներկայացված հայտեր</td><td>Նախահաշվային գին</td></tr></thead>' + "".join(
+                f'<tr><td>{lot}</td><td>{place}</td><td><a href="x">{name}</a> <a href="y.zip"><img/> </a>'
+                f'<a href="z">Ապրանքի ամբողջական նկարագիր</a></td><td>900000 AMD </td><td>1 AMD</td>'
+                f'<td{" data-tt=x" if rej else ""}>{"Մերժված" if rej else ""}</td></tr>'
+                for lot, place, name, rej in rows) + "</table>")
+PAST, A_PAST = t(NOW - dt.timedelta(hours=2)), t(NOW + dt.timedelta(hours=20))
+cona.execute("UPDATE auctions SET deadline=? WHERE tid IN (901, 906)", (PAST.replace(" ", "T"),))
+AUCTION_PAGES[901] = auction_page(AUCTION_LIST[0][1], AUCTION_LIST[0][2], GY, "Ապրանք", PAST, A_PAST,
+                                  status="Դիմում-Հայտարարության գնահատում") + bids_table(
+    [(1, 1, "Ա ՍՊԸ", False), (1, 2, "Բ ՍՊԸ", False), (2, 1, "Ա ՍՊԸ", False), (2, 2, "ԼԼԼ ՄԵՆԵՋՄԵՆԹ ՍՊԸ", True),
+     (3, 1, "Ա ՍՊԸ", False)])
+AUCTION_PAGES[906] = auction_page(AUCTION_LIST[5][1], AUCTION_LIST[5][2], "Գյումրու բժշկական կենտրոն ՓԲԸ", "Ապրանք",
+                                  PAST, A_PAST, status="Նախաաճուրդային", lots=[(1, "գրասենյակային սեղան", "500000")])
+bd = tb.parse_auction_details(AUCTION_PAGES[901])["bids"]
+assert len(bd) == 5 and bd[3] == {"lot": 2, "name": "ԼԼԼ ՄԵՆԵՋՄԵՆԹ ՍՊԸ", "rejected": True}, bd
+assert tb.parse_auction_details(AUCTION_PAGES[906])["bids"] is None
+private.clear()
+tb.job_auction_results(cona, tb.Armeps(FakeSession()), cfg)
+assert len(private) == 1, private                                 # 906 — таблица скрыта перед аукционом, ждём
+r = private[0]
+assert r.startswith("🔨 <b>ԷԼԵԿՏՐՈՆԱՅԻՆ ԱՃՈՒՐԴ՝ ՉԱՓԱԲԱԺԻՆՆԵՐ 0–1 ՀԱՅՏՈՎ</b>"), r
+assert "• 2. բազալտ (1 815 000 դրամ) — 1 հայտ՝ Ա ՍՊԸ (ևս 1՝ մերժված)" in r and "• 1." not in r and "• 3." not in r
+assert "Մնացած 1 չափաբաժնում՝ 2 և ավելի հայտ" in r          # лот 3 дороже лимита — не считается
+AUCTION_PAGES[906] = auction_page(AUCTION_LIST[5][1], AUCTION_LIST[5][2], "Գյումրու բժշկական կենտրոն ՓԲԸ", "Ապրանք",
+                                  PAST, A_PAST, status="Չկայացած")
+tb.job_auction_results(cona, tb.Armeps(FakeSession()), cfg)
+assert len(private) == 2 and private[1].startswith("📭 <b>ԷԼԵԿՏՐՈՆԱՅԻՆ ԱՃՈՒՐԴԸ ՉԻ ԿԱՅԱՑԵԼ</b>"), private
+assert "• 1. գրասենյակային սեղան (500 000 դրամ) — հայտ չկա" in private[1]
+tb.job_auction_results(cona, tb.Armeps(FakeSession()), cfg)
+assert len(private) == 2                                          # повторно не отправляется
+
+# аукционы в пятничной подборке
+conw = tb.db_connect(tempfile.mktemp(suffix=".db"))
+for i in range(3):
+    conw.execute("INSERT INTO results(rid,code,authority,title,norm,goods,single_source,state,deadline,n_bidders,bidders,reported)"
+                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (7000 + i, "x", tb.norm_authority(GY), "t", "t", 1, 0, "COMPLETED", "", 1, "", 1))
+    conw.execute("INSERT INTO cft(rid,code,authority,title_hy,deadline,posted,seen_at) VALUES(?,?,?,?,?,?,?)",
+                 (7100 + i, "c", GY, f"գնում {i}", (NOW + dt.timedelta(days=5)).isoformat(), 1, NOW.isoformat()))
+tb.remember_auction(conw, 901, {"code": "ՀՀՇՄԳՀՀԿՀ-ԷԱ-ԱՊՁԲ-117/26", "authority": GY, "title": "բազալտե խճի ձեռքբերում",
+                                "deadline": (NOW + dt.timedelta(days=3)).isoformat()}, 1815000, posted=1)
+dg = tb.build_weekly_digest(conw, cfg, NOW)
+assert "բազալտե խճի ձեռքբերում" in dg and "🔨 Էլեկտրոնային աճուրդ" in dg and "tid/901/" in dg, dg
 AUCTION_LIST.clear(); sent.clear(); private.clear()
 
 # ссылки: карточка и сразу список документов
