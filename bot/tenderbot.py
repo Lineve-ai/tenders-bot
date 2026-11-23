@@ -46,6 +46,9 @@ OPEN_FILTER = {
     "description": "", "CPVCodes": "", "cpvLabels": "", "estimatedValueMin": "", "estimatedValueMax": "",
     "tenderOpeningFromDate": "", "tenderOpeningUntilDate": "",
 }
+EAUCTION = "https://eauction.armeps.am"   # отдельная площадка электронных аукционов (с 24.11.2026 в боте)
+AUCTION_POSTS_PER_RUN = 8    # аукционов за один запуск (остальные — в следующий раз)
+AUCTION_MIN_DAYS = 2         # при первом знакомстве с площадкой: аукционы, где до конца приёма заявок меньше, не публикуем
 FIRST_RUN_POSTS = 5          # при самом первом запуске опубликовать столько, остальное запомнить
 MAX_POSTS_PER_RUN = 20       # не больше стольких постов за один запуск
 RETRY_PAUSES = (5, 20)       # паузы между повторами запроса, секунды
@@ -167,6 +170,9 @@ def db_connect(path=DB_PATH):
     CREATE TABLE IF NOT EXISTS contracts(
         id TEXT PRIMARY KEY, tender_code TEXT, authority TEXT, subject TEXT, ptype TEXT,
         supplier TEXT, tin TEXT, email TEXT, value REAL, saving REAL, signed TEXT, stems TEXT);
+    CREATE TABLE IF NOT EXISTS auctions(
+        tid INTEGER PRIMARY KEY, code TEXT, authority TEXT, title TEXT, ptype TEXT, deadline TEXT,
+        auction_at TEXT, min_lot_price INTEGER, posted INTEGER DEFAULT 0, seen_at TEXT);
     CREATE TABLE IF NOT EXISTS bidders(rid INTEGER, name TEXT, tin TEXT, PRIMARY KEY(rid, name));
     """)
     return con
@@ -427,6 +433,25 @@ class Armeps:
     def download(self, doc_id):
         return self.get("/epps/cft/downloadContractDocument.do",
                         params={"documentId": doc_id, "resourceId": "null"}).content
+
+    # --- электронные аукционы (eauction.armeps.am)
+    def auction_list(self, now=None, max_pages=40):
+        """Аукционы с ещё не закончившимся приёмом заявок (список отсортирован по сроку, поздние первыми)."""
+        now = now or dt.datetime.now()
+        out = []
+        for page in range(max_pages):
+            h = self._request(self.s.get, f"{EAUCTION}/hy/public/tender/by_end_bid_time/2/start/{page}").text
+            rows = parse_auction_list(h)
+            out += rows
+            if not rows or rows[-1]["deadline"] < now.isoformat(timespec="seconds"):
+                break
+        return [r for r in out if r["deadline"] >= now.isoformat(timespec="seconds")]
+
+    def auction_details(self, tid):
+        return parse_auction_details(self._request(self.s.get, auction_link(tid)).text)
+
+    def auction_invitation(self, tid):
+        return self._request(self.s.get, auction_zip_link(tid)).content
 
     # --- итоги приёма заявок
     def bid_report(self, d_from, d_to):
@@ -805,14 +830,6 @@ def post_title(c):
 
 
 def format_new_post(c, info, cfg, stats, prev, special=False):
-    limit = cfg["MAX_LOT_PRICE"]
-    priced = [l for l in info["lots"] if l["price"] is not None]
-    cheap = [l for l in priced if l["price"] <= limit]
-
-    shown = []
-
-    def price_of(l):
-        return amd(l["price"]) if l["price"] is not None else "գինը նշված չէ"
     if special:
         kind = PTYPE_HY.get(ptype_key(c.get("ptype")), "գնում")
         head = f"⚛️ <b>ԱՏՈՄԱՅԻՆ ԷԼԵԿՏՐԱԿԱՅԱՆ — {kind.upper()}</b>" + (" · կրկնակի հայտարարություն" if prev else "")
@@ -822,6 +839,21 @@ def format_new_post(c, info, cfg, stats, prev, special=False):
     lines = [head, "", f"<b>{esc(c['authority'])}</b>", esc(post_title(c)),
              f"Ծածկագիր՝ {esc(c['code'])} · {esc(procedure_hy(c['procedure']))}",
              f"Հայտերի ընդունման վերջնաժամկետ՝ <b>{fmt_date(c['deadline'])}</b>", ""]
+    lines += post_middle(c, info, cfg, stats, prev, special)
+    lines += [""] + links_lines(c["rid"])
+    return "\n".join(lines)
+
+
+def post_middle(c, info, cfg, stats, prev, special=False):
+    """Лоты, срок поставки, документы заявки и история заказчика — общее для закупок и аукционов."""
+    limit = cfg["MAX_LOT_PRICE"]
+    priced = [l for l in info["lots"] if l["price"] is not None]
+    cheap = [l for l in priced if l["price"] <= limit]
+
+    shown, lines = [], []
+
+    def price_of(l):
+        return amd(l["price"]) if l["price"] is not None else "գինը նշված չէ"
     if info["lots"] and not priced:
         shown = sorted(info["lots"], key=lambda l: l["n"])
         lines.append(f"Պատվիրատուն գինը չի հրապարակում։ Չափաբաժիններ՝ {len(shown)}")
@@ -857,8 +889,7 @@ def format_new_post(c, info, cfg, stats, prev, special=False):
     hist = history_lines(stats, prev)
     if hist:
         lines += [""] + [esc(x) for x in hist]
-    lines += [""] + links_lines(c["rid"])
-    return "\n".join(lines)
+    return lines
 
 
 def guarantee_doc(info, prices, cpv=()):
@@ -1111,6 +1142,186 @@ def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
         + ("" if complete else " (полный список не открылся, взяты только самые новые)"))
 
 
+# ---------------------------------------------------------------- электронные аукционы
+# eauction.armeps.am — отдельная площадка: до срока подаётся заявка (դիմում-հայտարարություն),
+# цена предлагается потом, на аукционе с понижением цены (Հակադարձ աճուրդ).
+
+AUCTION_ROW = re.compile(r"<tr><td>(\d+)</td><td>(.*?)</td><td>(.*?)</td><td>(\d+)</td><td>(.*?)</td><td>(.*?)</td>", re.S)
+AUCTION_OPEN = "Հրապարակված"
+AUCTION_PTYPE = {"Ապրանք": "Supplies", "Ծառայություն": "Services", "Աշխատանք": "Works"}
+# Топливо, медицина, лаборатория — как исключённые CPV 09 и 33 у обычных закупок (здесь CPV в списке нет)
+AUCTION_SKIP = re.compile(r"վառելիք|դիզել|բենզին|դեղ|բժշկական|լաբորատոր|ակնաբուժ|ստոմատոլոգ|ռեագենտ|ազդանյութ|"
+                          r"թթվածն|վիրաբուժ|ախտորոշ|топлив|бензин|дизел|лекарств|медицин", re.I)
+CPV_IN_TEXT = re.compile(r"(?<!\d)(\d{8})(?!\d)")
+
+
+def auction_link(tid):
+    return f"{EAUCTION}/hy/public/tender_details/by_end_bid_time/2/tid/{tid}/"
+
+
+def auction_zip_link(tid):
+    return f"{EAUCTION}/application/documents/public_invitation/tender_{tid}.zip"
+
+
+def auction_time(s):
+    s = norm_text(s)
+    m = re.match(r"(\d{4}-\d\d-\d\d) (\d\d:\d\d)(:\d\d)?", s)
+    return f"{m.group(1)}T{m.group(2)}{m.group(3) or ':00'}" if m else None
+
+
+def parse_auction_list(h):
+    return [{"tid": int(m[0]), "code": norm_text(html.unescape(strip_tags(m[1]))),
+             "title": norm_text(html.unescape(strip_tags(m[2]))), "lots_count": int(m[3]),
+             "status": norm_text(html.unescape(strip_tags(m[4]))), "deadline": auction_time(html.unescape(strip_tags(m[5])))}
+            for m in AUCTION_ROW.findall(h) if auction_time(html.unescape(strip_tags(m[5])))]
+
+
+def parse_auction_details(h):
+    t = norm_text(html.unescape(re.sub(r"<[^>]+>", " ", h)))
+    def between(a, b):
+        m = re.search(re.escape(a) + r"\s*(.*?)\s*" + b, t)
+        return m.group(1).strip() if m else ""
+    ptype_hy = between("Գնման տեսակ", r"(?:Պատասխաններ|Հրապարակման)")
+    lots = []
+    for m in re.finditer(r"\d{4,}\s+(\d{1,3})\s+(.{1,200}?)\s+([\d ]+)\s*AMD\s+\d{4}-\d\d-\d\d", t):
+        lots.append({"n": int(m.group(1)), "name": m.group(2).strip(), "price": parse_amount(m.group(3))})
+    return {"code": between("Ծածկագիր", "Վերնագիր"), "title": between("Վերնագիր", "Գնորդ"),
+            "authority": between("Գնորդ", "Գնման տեսակ"), "ptype": AUCTION_PTYPE.get(ptype_hy, ptype_hy),
+            "published": auction_time(between("Հրապարակման ժամանակ", "Հայտերի")),
+            "deadline": auction_time(between("Հայտերի ընդունման վերջնաժամկետ", "Հակադարձ")),
+            "auction_at": auction_time(between("Հակադարձ աճուրդ", r"(?:Դուք|Կարգավիճակ)")),
+            "status": between("Կարգավիճակ", r"(?:Հրավեր|Գնառաջարկներ|Ⓒ|$)"), "lots": lots}
+
+
+def auction_invitation_info(data):
+    """Приглашение из архива аукциона (hraver.docx): лоты с ценами, срок, обеспечение, CPV."""
+    info = {"lots": [], "term": None, "contract_guarantee": None, "docs_needed": [], "clauses": {}, "cpv": []}
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        names = z.namelist()
+        def fixed(n):
+            try:
+                return n.encode("cp437").decode("utf-8")
+            except UnicodeError:
+                return n
+        docx = [n for n in names if n.lower().endswith(".docx") and "texnikakan" not in n.lower()]
+        docx.sort(key=lambda n: (not re.search(r"hraver|հրավեր", fixed(n), re.I), "_ru" in n.lower(), n))
+        for n in docx[:2]:
+            tables, text = docx_tables_and_text(z.read(n))
+            parsed = parse_invitation(tables, text)
+            info["cpv"] = sorted(set(c for c in CPV_IN_TEXT.findall(text) if not c.startswith("0551")))
+            if parsed["lots"]:
+                info.update(parsed)
+                break
+    return info
+
+
+def auction_skipped_by_subject(cfg, a, info):
+    """Топливо и медицина: по названиям лотов (название закупки содержит имя заказчика — «բժշկական կենտրոն»)
+    и по кодам CPV из приглашения."""
+    names = [l["name"] for l in info["lots"] if l.get("name")] or [a["title"].split("համար")[-1]]
+    hit = sum(1 for n in names if AUCTION_SKIP.search(n))
+    cpv = info.get("cpv") or []
+    bad_cpv = sum(1 for c in cpv if any(c.startswith(x) for x in cfg["EXCLUDE_CPV"]))
+    return hit * 2 >= len(names) or (cpv and bad_cpv * 2 > len(cpv))
+
+
+def check_auction(api, cfg, row, now=None):
+    """(данные, разбор приглашения, минимальная цена, подходит ли)"""
+    now = now or dt.datetime.now()
+    a = api.auction_details(row["tid"])
+    a["tid"] = row["tid"]
+    a["code"] = a["code"] or row["code"]
+    a["title"] = a["title"] or row["title"]
+    a["deadline"] = a["deadline"] or row["deadline"]
+    if row["status"] != AUCTION_OPEN or not a["deadline"] or a["deadline"] <= now.isoformat(timespec="seconds"):
+        return a, None, None, False
+    if ptype_key(a["ptype"]) not in ("goods", "services") or is_excluded(cfg, a["authority"], a["code"]):
+        return a, None, None, False
+    try:
+        info = auction_invitation_info(api.auction_invitation(row["tid"]))
+    except Exception as e:
+        log("  приглашение аукциона не прочитано:", row["tid"], repr(e)[:120])
+        info = {"lots": [], "term": None, "contract_guarantee": None, "docs_needed": [], "clauses": {}, "cpv": []}
+    if not info["lots"] and a["lots"]:
+        info["lots"] = a["lots"]            # стартовые цены со страницы аукциона
+    if auction_skipped_by_subject(cfg, a, info):
+        return a, info, None, False
+    prices = [l["price"] for l in info["lots"] if l["price"] is not None]
+    min_price = min(prices) if prices else None
+    ok = (min_price is not None and min_price <= cfg["MAX_LOT_PRICE"]) or (min_price is None and cfg["POST_IF_NO_PRICE"])
+    return a, info, min_price, bool(ok)
+
+
+AUCTION_DOCS = ["Մասնակցության դիմում-հայտարարություն (մինչև վերջնաժամկետը)", "Գնային առաջարկ՝ աճուրդի ժամանակ"]
+
+
+def format_auction_post(a, info, cfg, stats):
+    services = ptype_key(a.get("ptype")) == "services"
+    c = {"rid": a["tid"], "authority": a["authority"], "title_hy": a["title"], "code": a["code"],
+         "deadline": a["deadline"], "ptype": a["ptype"], "cpv": info.get("cpv") or []}
+    kind = "ԾԱՌԱՅՈՒԹՅՈՒՆՆԵՐ" if services else "ԱՊՐԱՆՔՆԵՐ"
+    lines = [f"🔨 <b>ԷԼԵԿՏՐՈՆԱՅԻՆ ԱՃՈՒՐԴ · {kind}</b>", "", f"<b>{esc(a['authority'])}</b>", esc(a["title"]),
+             f"Ծածկագիր՝ {esc(a['code'])}",
+             f"Դիմումների ընդունման վերջնաժամկետ՝ <b>{fmt_date(a['deadline'])}</b>"]
+    if a.get("auction_at"):
+        lines.append(f"Աճուրդ՝ <b>{fmt_date(a['auction_at'])}</b> (գինը նվազեցվում է աճուրդի ընթացքում)")
+    # заявка — это դիմում-հայտարարություն; цену предлагают на самом аукционе
+    lines += [""] + post_middle(c, dict(info, docs_needed=AUCTION_DOCS, clauses={}), cfg, stats, [])
+    lines += ["", f'🔗 <a href="{auction_link(a["tid"])}">Աճուրդը eauction.armeps.am-ում</a>',
+              f'📄 <a href="{auction_zip_link(a["tid"])}">Հրավերը և տեխնիկական բնութագիրը (zip)</a>']
+    return "\n".join(lines)
+
+
+def remember_auction(con, tid, a=None, min_price=None, posted=0):
+    a = a or {}
+    con.execute("INSERT OR IGNORE INTO auctions(tid,code,authority,title,ptype,deadline,auction_at,min_lot_price,posted,seen_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (tid, a.get("code"), a.get("authority"), a.get("title"), a.get("ptype"), a.get("deadline"),
+                 a.get("auction_at"), min_price, posted, dt.datetime.now().isoformat()))
+    con.commit()
+
+
+def job_auctions(con, api, cfg, limit=AUCTION_POSTS_PER_RUN, now=None):
+    now = now or dt.datetime.now()
+    rows = [r for r in api.auction_list(now) if r["status"] == AUCTION_OPEN]
+    first = not meta_get(con, "auctions_start")
+    if first:
+        # Первое знакомство с площадкой: открытые аукционы публикуются постепенно (не больше limit за запуск),
+        # кроме тех, где до конца приёма заявок осталось меньше AUCTION_MIN_DAYS — подготовиться уже не успеть.
+        soon = (now + dt.timedelta(days=AUCTION_MIN_DAYS)).isoformat(timespec="seconds")
+        for r in rows:
+            if r["deadline"] < soon:
+                remember_auction(con, r["tid"], {"code": r["code"], "title": r["title"], "deadline": r["deadline"]})
+        meta_set(con, "auctions_start", now.isoformat())
+    sent = 0
+    for r in sorted(rows, key=lambda r: r["deadline"]):     # сначала те, где срок ближе
+        if con.execute("SELECT 1 FROM auctions WHERE tid=?", (r["tid"],)).fetchone():
+            continue
+        if sent >= limit:
+            break
+        try:
+            a, info, min_price, ok = check_auction(api, cfg, r, now)
+        except Exception as e:
+            log("  аукцион не прочитан, попробую в следующий раз:", r["tid"], repr(e)[:150])
+            continue
+        posted = 0
+        if ok:
+            stats = authority_stats(con, a["authority"], goods_only=ptype_key(a["ptype"]) == "goods")
+            send_telegram(cfg, format_auction_post(a, info, cfg, stats))
+            to = cfg.get("OWNER_CHAT") or cfg["PRIVATE_CHAT"]
+            if to:
+                try:
+                    sp = suppliers_post(con, {"authority": a["authority"], "ptype": a["ptype"], "title_hy": a["title"],
+                                              "title_ru": a["title"], "code": a["code"], "rid": a["tid"], "auction": True}, info)
+                    if sp:
+                        send_telegram(cfg, sp, chat=to)
+                except Exception as e:
+                    log("  список фирм не отправлен:", r["tid"], repr(e)[:150])
+            posted, sent = 1, sent + 1
+        remember_auction(con, r["tid"], a, min_price, posted)
+    log(f"Электронные аукционы: открытых {len(rows)}, отправлено {sent}")
+
+
 # ---------------------------------------------------------------- кто может заинтересоваться закупкой
 # Реестр договоров armeps: по каждому договору — победитель (название, ՀՎՀՀ, e-mail), предмет договора и сумма.
 # Для новой закупки ищем договоры с похожим предметом и показываем фирмы, которые такое уже поставляли.
@@ -1280,8 +1491,12 @@ def format_suppliers_post(c, firms, bidders, services=False):
     if bidders:
         lines += ["", "<b>Подавали заявки на прошлые закупки этого заказчика</b> (×N — сколько раз):",
                   "; ".join(esc(n) + (f" (×{k})" if k > 1 else "") for n, k in bidders)]
-    lines += ["", f'🔗 <a href="{cft_link(c["rid"])}">Объявление на armeps.am</a> · '
-                  f'📄 <a href="{docs_link(c["rid"])}">Документы</a>']
+    if c.get("auction"):
+        lines += ["", f'🔗 <a href="{auction_link(c["rid"])}">Аукцион на eauction.armeps.am</a> · '
+                      f'📄 <a href="{auction_zip_link(c["rid"])}">Приглашение (zip)</a>']
+    else:
+        lines += ["", f'🔗 <a href="{cft_link(c["rid"])}">Объявление на armeps.am</a> · '
+                      f'📄 <a href="{docs_link(c["rid"])}">Документы</a>']
     return "\n".join(lines)
 
 
@@ -1339,6 +1554,7 @@ def cmd_run(con, api, cfg):
     bug, site_down = False, False
     for name, job in (("итоги", lambda: job_results(con, api, cfg)),
                       ("договоры", lambda: job_contracts(con, api)),
+                      ("аукционы", lambda: job_auctions(con, api, cfg)),
                       ("новые", lambda: job_new(con, api, cfg,
                                                 FIRST_RUN_POSTS if first_new else MAX_POSTS_PER_RUN, first_new))):
         try:
@@ -1576,7 +1792,33 @@ def cmd_test(api, cfg):
     if recent:
         step("Атомная станция", special)
 
+    auction_sample = []
+
+    def auctions():
+        rows = [r for r in api.auction_list() if r["status"] == AUCTION_OPEN]
+        if not rows:
+            return "открытых аукционов нет"
+        checked, good, reasons = 0, 0, {}
+        for r in sorted(rows, key=lambda r: r["deadline"], reverse=True)[:40]:   # самые свежие
+            a, info, min_price, ok = check_auction(api, cfg, r)
+            checked += 1
+            if ok:
+                good += 1
+                if not auction_sample:
+                    auction_sample.append((a, info))
+            else:
+                why = ("работы" if ptype_key(a.get("ptype")) == "works" else
+                       "топливо/медицина" if info is not None and auction_skipped_by_subject(cfg, a, info) else
+                       "дороже лимита или без цены")
+                reasons[why] = reasons.get(why, 0) + 1
+        return (f"открытых аукционов: {len(rows)}; из {checked} самых свежих подходят {good}"
+                + (" (не подходят: " + ", ".join(f"{k} — {v}" for k, v in reasons.items()) + ")" if reasons else ""))
+    step("Электронные аукционы (eauction.armeps.am)", auctions)
+
     text = "## Тестовый запуск — отчёт\n\n" + "\n\n".join(report)
+    if auction_sample:
+        text += "\n\n### Так будет выглядеть пост об аукционе\n\n```\n" + re.sub(
+            r"<[^>]+>", "", html.unescape(format_auction_post(*auction_sample[0], cfg, None))) + "\n```\n"
     def plain(c, info):
         return re.sub(r"<[^>]+>", "", html.unescape(format_new_post(c, info, cfg, None, [], c.get("special", False))))
     if sample:

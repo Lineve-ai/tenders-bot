@@ -1,5 +1,5 @@
 """Проверка бота на образцах страниц armeps.am без выхода в интернет: python tests/test_bot.py"""
-import io, os, sys, zipfile, datetime as dt, tempfile
+import io, os, re, sys, zipfile, datetime as dt, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bot"))
 import tenderbot as tb
 
@@ -151,11 +151,45 @@ class Resp:
 
 CONTRACTS = []                 # реестр договоров (по умолчанию пустой)
 
+AUCTION_LIST, AUCTION_PAGES, AUCTION_ZIPS = [], {}, {}     # площадка аукционов: по умолчанию пусто
+
+
+def auction_list_html(rows):
+    return "<table class=\"tb\"><tbody>" + "".join(
+        f'<tr><td>{tid}</td><td>{code}</td><td>{title}</td><td>{n}</td><td>{status}</td><td>{deadline}</td>'
+        f'<td><div class="tc"><a title="Մանրամասներ" href="https://eauction.armeps.am/hy/public/tender_details/by_end_bid_time/2/tid/{tid}/">'
+        f'<span class="tb_det"></span></a> </div></td>' for tid, code, title, n, status, deadline in rows) + "</tbody></table>"
+
+
+def auction_page(code, title, authority, ptype_hy, deadline, auction_at, status="Հրապարակված", lots=()):
+    lot_html = ""
+    if lots:
+        lot_html = "<h3>Գնառաջարկներ</h3><table><tr><td>Հ/հ</td><td>Չափաբաժնի համար</td><td>Չափաբաժնի անվանում</td>" \
+                   "<td>Աճուրդի մեկնարկային գին</td><td>Մեկնարկ</td></tr>" + "".join(
+                       f"<tr><td>48846{n}</td><td>{n}</td><td>{name}</td><td>{price} AMD</td><td>{auction_at}</td></tr>"
+                       for n, name, price in lots) + "</table>"
+    return (f"<div>Ցանկ</div><table><tr><td>Ծածկագիր</td><td>{code}</td></tr><tr><td>Վերնագիր</td><td>{title}</td></tr>"
+            f"<tr><td>Գնորդ</td><td>{authority}</td></tr><tr><td>Գնման տեսակ</td><td>{ptype_hy}</td></tr>"
+            f"<tr><td>Պատասխաններ և պարզաբանումներ</td></tr><tr><td>Հրապարակման ժամանակ</td><td>2026-11-10 16:05:18</td></tr>"
+            f"<tr><td>Հայտերի ընդունման վերջնաժամկետ</td><td>{deadline}</td></tr><tr><td>Հակադարձ աճուրդ</td><td>{auction_at}</td></tr>"
+            f"<tr><td>Դուք կարող եք ուղարկել հարցում նախքան</td><td>2026-11-18 12:00:00</td></tr>"
+            f"<tr><td>Կարգավիճակ</td><td>{status}</td></tr><tr><td>Հրավեր</td><td><a href='#'>Բեռնել</a></td></tr></table>"
+            f"{lot_html}<footer>ⒸԲոլոր իրավունքները պաշտպանված են 2026</footer>")
+
+
 class FakeSession:
     def __init__(self): self.headers = {}; self.calls = []
     def get(self, url, params=None, timeout=None):
         self.calls.append(("GET", url, params))
         if url.endswith("/epps/home.do"): self.home = True; return Resp("home")
+        if "eauction.armeps.am/hy/public/tender/by_end_bid_time/2/start/" in url:
+            return Resp(auction_list_html(AUCTION_LIST) if url.endswith("/start/0") else "")
+        if "eauction.armeps.am/hy/public/tender_details/" in url:
+            return Resp(AUCTION_PAGES[int(url.rstrip("/").split("/")[-1])])
+        if "eauction.armeps.am/application/documents/public_invitation/" in url:
+            tid = int(re.search(r"tender_(\d+)\.zip", url).group(1))
+            if tid not in AUCTION_ZIPS: return Resp("Not found", status=404)
+            return Resp(content=AUCTION_ZIPS[tid])
         if "quickSearchAction" in url:      # как на настоящем сайте: без захода на главную поиск отвечает ошибкой 500
             return Resp(QUICK) if getattr(self, "home", False) else Resp("An error has occurred", status=500)
         if "advancedSearchCFT" in url:
@@ -554,6 +588,68 @@ infos = {"lots": [{"n": 1, "name": TITLE[:-7], "price": 992000}], "term": None, 
          "docs_needed": dn, "clauses": cl}
 post = tb.format_new_post(cs, infos, cfg, None, [])
 assert "Գինը՝ <b>992 000 դրամ</b>" in post and "Չափաբաժիններ" not in post and "ոռոգմա " not in post and "լիցենզիա, մասնագիտական" in post, post
+
+# --- электронные аукционы (eauction.armeps.am)
+def zip_of(files):
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        for n, data in files.items(): z.writestr(n, data)
+    return b.getvalue()
+
+def lots_docx(rows):
+    return make_docx([], [[["Չափաբաժնի", "Չափաբաժնի անվանումը"], ["համարը", "Գնման գինը /ՀՀ դրամ/", ""]] +
+                          [[str(n), price, name] for n, price, name in rows]],
+                     ["Պայմանագրի ապահովումը ներկայացվում է պայմանագրի գնի 10 տոկոսի չափով"])
+
+def t(d): return d.strftime("%Y-%m-%d %H:%M:%S")
+GY = "ՀՀ Շիրակի մարզ Գյումրու համայնքապետարանի աշխատակազմ ՀԿՀ"
+D10, D1, A11 = t(NOW + dt.timedelta(days=10)), t(NOW + dt.timedelta(days=1)), t(NOW + dt.timedelta(days=11))
+AUCTION_LIST[:] = [
+    (901, "ՀՀՇՄԳՀՀԿՀ-ԷԱ-ԱՊՁԲ-117/26", "Գյումրու համայնքապետարանի կարիքների համար բազալտե խճի ձեռքբերում", 3, "Հրապարակված", D10),
+    (902, "ԵԲԳԿ-ԷԱՃԱՊՁԲ-27/8", "բժշկական պարագաների", 2, "Հրապարակված", D10),
+    (903, "X-ԷԱՃԱՇՁԲ-26/1", "ճանապարհի նորոգում", 1, "Հրապարակված", D10),
+    (904, "X-ԷԱՃԱՊՁԲ-26/4", "թուղթ", 1, "Հրապարակված", D1),
+    (905, "X-ԷԱՃԱՊՁԲ-26/5", "աթոռներ", 1, "Չեղարկված", D10),
+    (906, "ԳԲԿ-ԷԱՃԱՊՁԲ-26/6", "Գյումրու բժշկական կենտրոն ՓԲԸ-ի կարիքների համար կահույքի ձեռքբերում", 1, "Հրապարակված", D10),
+]
+rows = tb.parse_auction_list(auction_list_html(AUCTION_LIST))
+assert [r["tid"] for r in rows] == [901, 902, 903, 904, 905, 906] and rows[0]["deadline"] == D10.replace(" ", "T")
+AUCTION_PAGES.update({
+    901: auction_page(AUCTION_LIST[0][1], AUCTION_LIST[0][2], GY, "Ապրանք", D10, A11),
+    902: auction_page(AUCTION_LIST[1][1], AUCTION_LIST[1][2], "Երևանի բժշկական կենտրոն", "Ապրանք", D10, A11),
+    903: auction_page(AUCTION_LIST[2][1], AUCTION_LIST[2][2], GY, "Աշխատանք", D10, A11),
+    904: auction_page(AUCTION_LIST[3][1], AUCTION_LIST[3][2], GY, "Ապրանք", D1, A11),
+    906: auction_page(AUCTION_LIST[5][1], AUCTION_LIST[5][2], "Գյումրու բժշկական կենտրոն ՓԲԸ", "Ապրանք", D10, A11,
+                      lots=[(1, "գրասենյակային սեղան", "500000")]),
+})
+AUCTION_ZIPS.update({
+    901: zip_of({"hraver.docx": lots_docx([(1, "1 815 000", "բազալտ"), (2, "1 815 000", "բազալտ"), (3, "9 000 000", "բազալտ")]),
+                 "hraver_ru.docx": lots_docx([(1, "1 815 000", "базальт")]), "lot_1_i_texnikakan_bnutagir.docx": b"x"}),
+    902: zip_of({"hraver.docx": lots_docx([(1, "300 000", "Բժշկական պարագաներ"), (2, "200 000", "դեղորայք")])}),
+    904: zip_of({"hraver.docx": lots_docx([(1, "100 000", "թուղթ")])}),
+})                                                            # у 906 архива нет — цены берутся со страницы аукциона
+d = tb.parse_auction_details(AUCTION_PAGES[906])
+assert d["authority"] == "Գյումրու բժշկական կենտրոն ՓԲԸ" and d["ptype"] == "Supplies" and d["deadline"] == D10.replace(" ", "T")
+assert d["auction_at"] == A11.replace(" ", "T") and d["status"] == "Հրապարակված"
+assert d["lots"] == [{"n": 1, "name": "գրասենյակային սեղան", "price": 500000}], d["lots"]
+cona = tb.db_connect(tempfile.mktemp(suffix=".db"))
+sent.clear(); private.clear()
+tb.job_auctions(cona, tb.Armeps(FakeSession()), cfg)
+assert len(sent) == 2, sent                       # щебень и мебель; медицина, работы, «1 день до срока», отменённый — нет
+gy = next(x for x in sent if "117/26" in x)
+assert gy.startswith("🔨 <b>ԷԼԵԿՏՐՈՆԱՅԻՆ ԱՃՈՒՐԴ · ԱՊՐԱՆՔՆԵՐ</b>"), gy
+assert f"Դիմումների ընդունման վերջնաժամկետ՝ <b>{tb.fmt_date(D10.replace(' ', 'T'))}</b>" in gy
+assert f"Աճուրդ՝ <b>{tb.fmt_date(A11.replace(' ', 'T'))}</b>" in gy
+assert "Չափաբաժիններ՝ 2" in gy and "Եվս 1 չափաբաժին՝ ավելի մեծ գումարով" in gy        # лот на 9 млн дороже лимита 6 млн
+assert "• Մասնակցության դիմում-հայտարարություն (մինչև վերջնաժամկետը)" in gy and "• Գնային առաջարկ՝ աճուրդի ժամանակ" in gy
+assert "տուժանքի" in gy and "tender_901.zip" in gy and "tid/901/" in gy
+assert any("Գինը՝ <b>500 000 դրամ</b>" in x or "գրասենյակային սեղան" in x for x in sent)
+assert cona.execute("SELECT posted FROM auctions WHERE tid=904").fetchone() == (0,)          # запомнен без поста
+assert cona.execute("SELECT COUNT(*) FROM auctions").fetchone()[0] == 5                      # отменённый не берётся
+assert any("Аукцион на eauction.armeps.am" in x for x in private) or not private
+tb.job_auctions(cona, tb.Armeps(FakeSession()), cfg)
+assert len(sent) == 2                                             # второй запуск — ничего нового
+AUCTION_LIST.clear(); sent.clear(); private.clear()
 
 # ссылки: карточка и сразу список документов
 assert 'listContractDocuments.do?resourceId=101">Հրավերը և փաստաթղթերը</a>' in tb.format_new_post(*tb.check_cft(tb.Armeps(FakeSession()), cfg, 101)[:2], cfg, None, [])
