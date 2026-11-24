@@ -2183,8 +2183,8 @@ def outreach_candidates(con, now=None, min_days=OUTREACH_MIN_DAYS, top=OUTREACH_
                  low_share=round(st["low"] / st["count"], 2),
                  post_url=f"https://t.me/{channel}/{r['post_id']}" if r["post_id"] else None,
                  price_total=sum(l["price"] or 0 for l in r["lots"]) or None,
-                 firms=[{k: f[k] for k in ("name", "tin", "email", "n", "same", "subject", "value", "signed")}
-                        for f in firms],
+                 firms=[dict({k: f[k] for k in ("name", "tin", "n", "same", "subject", "value", "signed")},
+                             email=f["email"] if "@" in (f["email"] or "") else None) for f in firms],
                  past_bidders=authority_bidders(con, r["authority"], r["id"] if r["kind"] == "tender" else 0,
                                                 texts=texts))
         out.append(r)
