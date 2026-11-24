@@ -1338,7 +1338,8 @@ def job_auctions(con, api, cfg, limit=AUCTION_POSTS_PER_RUN, now=None):
             if to:
                 try:
                     sp = suppliers_post(con, {"authority": a["authority"], "ptype": a["ptype"], "title_hy": a["title"],
-                                              "title_ru": a["title"], "code": a["code"], "rid": a["tid"], "auction": True}, info)
+                                              "title_ru": a["title"], "code": a["code"], "rid": a["tid"], "auction": True,
+                                              "deadline": a.get("deadline"), "auction_at": a.get("auction_at")}, info)
                     if sp:
                         send_telegram(cfg, sp, chat=to)
                 except Exception as e:
@@ -1517,9 +1518,7 @@ def likely_suppliers(con, authority, texts, services=False, top=SUPPLIERS_TOP):
     idx = _contract_index(con)
     if not idx["n"]:
         return []
-    want = set()
-    for t in texts:
-        want |= stems_of(t)
+    want = subject_stems(texts, authority)
     if not want:
         return []
     n, df = idx["n"], idx["df"]
@@ -1555,12 +1554,35 @@ def likely_suppliers(con, authority, texts, services=False, top=SUPPLIERS_TOP):
     return sorted(firms.values(), key=lambda f: (-f["score"], -f["n"]))[:top]
 
 
-def authority_bidders(con, authority, exclude_rid=0, top=10):
-    """Кто подавал заявки на прошлые закупки этого заказчика (из итогов приёма заявок)."""
-    rows = con.execute("SELECT bidders FROM results WHERE authority=? AND rid<>? AND bidders<>''",
+def subject_stems(texts, authority=""):
+    """Основы слов предмета закупки без слов из имени заказчика («Գյումրու», «համայնքապետարան»…)."""
+    want = set()
+    for t in texts:
+        want |= stems_of(t)
+    return drop_authority_stems(want, authority)
+
+
+def drop_authority_stems(stems, authority):
+    """Убрать слова из имени заказчика с учётом окончаний: «դպրոցի» — это тот же «դպրոց»."""
+    auth = stems_of(authority)
+    return {x for x in stems if not any(x.startswith(a) or a.startswith(x) for a in auth)}
+
+
+def authority_bidders(con, authority, exclude_rid=0, top=10, texts=None):
+    """Кто подавал заявки на прошлые ПОХОЖИЕ закупки этого заказчика (из итогов приёма заявок).
+    Похожесть — по редким словам названия, как у списка фирм; без texts — все закупки заказчика."""
+    rows = con.execute("SELECT bidders, title FROM results WHERE authority=? AND rid<>? AND bidders<>''",
                        (norm_authority(authority), exclude_rid)).fetchall()
+    if texts is not None:
+        want = subject_stems(texts, authority)
+        idx = _contract_index(con)
+        n, df = max(idx["n"], 1), idx["df"]
+        def similar(title):
+            shared = want & drop_authority_stems(stems_of(title), authority)
+            return sum(math.log(n / df[x]) if df.get(x) else 3.0 for x in shared) >= 3.0
+        rows = [r for r in rows if similar(r[1])]
     cnt = {}
-    for (b,) in rows:
+    for (b, _) in rows:
         for name in {norm_text(x) for x in b.split(" | ") if norm_text(x)}:
             cnt[name] = cnt.get(name, 0) + 1
     return sorted(cnt.items(), key=lambda x: (-x[1], x[0]))[:top]
@@ -1574,7 +1596,8 @@ def format_suppliers_post(c, firms, bidders, services=False):
     t = c.get("title_ru") or post_title(c)
     t = t if len(t) <= 150 else t[:147] + "…"
     lines = ["👥 <b>КТО МОЖЕТ ЗАИНТЕРЕСОВАТЬСЯ</b>", "", f"<b>{esc(c['authority'])}</b>", esc(t),
-             f"Код: {esc(c.get('code'))} · приём заявок до {fmt_date(c.get('deadline'))}"]
+             f"Код: {esc(c.get('code'))} · приём заявок до {fmt_date(c.get('deadline'))}"
+             + (f" · аукцион {fmt_date(c['auction_at'])}" if c.get("auction_at") else "")]
     if firms:
         what = "услуги" if services else "товары"
         lines += ["", f"<b>Похожие {what} уже поставляли</b> (договоры за последние 12 месяцев):"]
@@ -1588,7 +1611,7 @@ def format_suppliers_post(c, firms, bidders, services=False):
         if any(f["same"] for f in firms):
             lines.append("⭐ — уже работали с этим заказчиком (скорее всего, о закупке знают)")
     if bidders:
-        lines += ["", "<b>Подавали заявки на прошлые закупки этого заказчика</b> (×N — сколько раз):",
+        lines += ["", "<b>Подавали заявки на похожие закупки этого заказчика</b> (×N — сколько раз):",
                   "; ".join(esc(n) + (f" (×{k})" if k > 1 else "") for n, k in bidders)]
     if c.get("auction"):
         lines += ["", f'🔗 <a href="{auction_link(c["rid"])}">Аукцион на eauction.armeps.am</a> · '
@@ -1604,7 +1627,7 @@ def suppliers_post(con, c, info, exclude_rid=0):
     # названия лотов (бывают по-русски, если смета взята из русской версии) + армянское название закупки
     texts = [l["name"] for l in (info or {}).get("lots", []) if l.get("name")] + [c.get("title_hy") or ""]
     firms = likely_suppliers(con, c.get("authority"), texts, services)
-    bidders = authority_bidders(con, c.get("authority"), exclude_rid)
+    bidders = authority_bidders(con, c.get("authority"), exclude_rid, texts=texts)
     return format_suppliers_post(c, firms, bidders, services)
 
 

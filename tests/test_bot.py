@@ -750,10 +750,15 @@ assert tb.store_contracts(tempfile and tb.db_connect(":memory:"), [ctr(9, "Ե Ս
 assert tb.stems_of("լվացման ծառայություններրի ձեռքբերման հայտարարությունև հրավեր") == {"լվացմա", "ծառայո"} - tb.STOP_STEMS
 assert tb.likely_suppliers(conc, "x", ["ձեռքբերում"]) == [] and tb.likely_suppliers(conc, "x", ["Աթոռներ"]) == []
 conc.execute("INSERT INTO results(rid,code,authority,title,norm,goods,single_source,state,deadline,n_bidders,bidders,reported) "
-             "VALUES(1,'C',?, 't','t',1,0,'COMPLETED','2026-10-01',2,'Ա ՍՊԸ | Զ ԱՁ',1)", (tb.norm_authority("Գ դպրոց"),))
+             "VALUES(1,'C',?, 'Գ դպրոցի կարիքների համար գրատախտակների ձեռքբերում','t',1,0,'COMPLETED','2026-10-01',2,'Ա ՍՊԸ | Զ ԱՁ',1)", (tb.norm_authority("Գ դպրոց"),))
 conc.execute("INSERT INTO results(rid,code,authority,title,norm,goods,single_source,state,deadline,n_bidders,bidders,reported) "
-             "VALUES(2,'C',?, 't','t',1,0,'COMPLETED','2026-10-02',1,'Զ ԱՁ',1)", (tb.norm_authority("Գ դպրոց"),))
-assert tb.authority_bidders(conc, "«Գ դպրոց»") == [("Զ ԱՁ", 2), ("Ա ՍՊԸ", 1)]
+             "VALUES(2,'C',?, 'Գրատախտակ մարկերային','t',1,0,'COMPLETED','2026-10-02',1,'Զ ԱՁ',1)", (tb.norm_authority("Գ դպրոց"),))
+conc.execute("INSERT INTO results(rid,code,authority,title,norm,goods,single_source,state,deadline,n_bidders,bidders,reported) "
+             "VALUES(3,'C',?, 'Գ դպրոցի կարիքների համար տեխնիկական հսկողություն','t',0,0,'COMPLETED','2026-10-03',1,'Հսկիչ ՍՊԸ',1)", (tb.norm_authority("Գ դպրոց"),))
+assert tb.authority_bidders(conc, "«Գ դպրոց»") == [("Զ ԱՁ", 2), ("Ա ՍՊԸ", 1), ("Հսկիչ ՍՊԸ", 1)]
+# только похожие закупки заказчика: технадзор к доскам не относится, слова из имени заказчика не в счёт
+assert tb.authority_bidders(conc, "«Գ դպրոց»", texts=["Գրատախտակ"]) == [("Զ ԱՁ", 2), ("Ա ՍՊԸ", 1)]
+assert tb.authority_bidders(conc, "«Գ դպրոց»", texts=["Գ դպրոցի կարիքների համար աթոռներ"]) == []
 cc = {"rid": 77, "authority": "Գ դպրոց", "title_hy": "Գրատախտակների ձեռքբերում", "code": "Գ-ԳՀԱՊՁԲ-26/1",
       "deadline": "2026-12-01T10:00:00", "ptype": "Supplies"}
 sp = tb.suppliers_post(conc, cc, {"lots": [{"n": 1, "name": "Գրատախտակ մարկերային", "price": 90000}]})
@@ -764,6 +769,8 @@ assert "Похожие товары уже поставляли" in sp and "Գր
 assert "Закупка досок" in tb.suppliers_post(conc, dict(cc, title_ru="Закупка досок"), {"lots": [{"n": 1, "name": "Գրատախտակ", "price": 1}]})
 assert "Թ1 ՍՊԸ" not in sp and "Գ ՍՊԸ" not in sp
 assert tb.format_suppliers_post(cc, [], []) is None
+assert "приём заявок до 01.12.2026 10:00 · аукцион 02.12.2026 12:00" in tb.format_suppliers_post(
+    dict(cc, auction=True, auction_at="2026-12-02T12:00:00"), [], [("Զ ԱՁ", 1)])
 # в закрытый канал при новой закупке (если есть что показать); в открытый — ничего лишнего
 LIST75 = "".join(ROW.format(rid=r) for r in [101])
 db6 = tempfile.mktemp(suffix=".db"); con6 = tb.db_connect(db6); tb.meta_set(con6, "open_list", "1")
