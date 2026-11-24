@@ -1,0 +1,36 @@
+name: Подборка для рассылки фирмам
+
+# Только читает память бота (кеш) и печатает закупки с низкой конкуренцией
+# и фирмы из реестра договоров. В канал ничего не отправляет, память не меняет.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  outreach:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TELEGRAM_CHANNEL: ${{ vars.TELEGRAM_CHANNEL || '@tenders_am' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet requests
+      - name: Память бота (только чтение)
+        uses: actions/cache/restore@v4
+        with:
+          path: data/tenders.db
+          key: tenders-db-${{ github.run_id }}
+          restore-keys: tenders-db-
+      - name: Подборка
+        run: python bot/tenderbot.py outreach
+      - name: Сохранить подборку файлом
+        uses: actions/upload-artifact@v4
+        with:
+          name: outreach
+          path: data/outreach.json
+          retention-days: 7

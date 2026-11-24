@@ -822,6 +822,36 @@ tb.store_results(con9, tb.Armeps(FakeSession()), [dict(BID[2], id="tin", armepsI
 assert con9.execute("SELECT name, tin FROM bidders WHERE rid=4242").fetchall() == [("Ժ ՍՊԸ", "0555")]
 sent.clear()
 
+# --- подборка для рассылки: открытый канал, 🟢 у заказчика, срок не раньше чем через 4 дня, есть фирмы
+dbo = tempfile.mktemp(suffix=".db"); cono = tb.db_connect(dbo); now_o = dt.datetime(2026, 11, 25, 10)
+tb.store_contracts(cono, rows)
+for i, (auth, n) in enumerate([("Գ դպրոց", 1), ("Գ դպրոց", 0), ("Գ դպրոց", 2), ("Ծ դպրոց", 5), ("Ծ դպրոց", 6), ("Ծ դպրոց", 4)]):
+    cono.execute("INSERT INTO results(rid,code,authority,title,norm,goods,single_source,state,deadline,n_bidders,bidders,reported) "
+                 "VALUES(?,?,?,?,?,1,0,'COMPLETED','2026-10-01',?,?,1)",
+                 (900 + i, "C", tb.norm_authority(auth), "Գրատախտակ", "t", n, "Զ ԱՁ" if n else ""))
+lot = [{"n": 1, "name": "Գրատախտակ մարկերային", "price": 90000}]
+tb.remember_cft(cono, 501, {"code": "Գ-1", "authority": "Գ դպրոց", "title_hy": "Գրատախտակների ձեռքբերում", "ptype": "Supplies",
+                            "deadline": "2026-12-05T10:00:00"}, 90000, 1, 77, lot)
+tb.remember_cft(cono, 502, {"code": "Գ-2", "authority": "Գ դպրոց", "title_hy": "Գրատախտակներ", "ptype": "Supplies",
+                            "deadline": "2026-11-27T10:00:00"}, 90000, 1, 78, lot)               # срок слишком близко
+tb.remember_cft(cono, 503, {"code": "Ծ-1", "authority": "Ծ դպրոց", "title_hy": "Գրատախտակներ", "ptype": "Supplies",
+                            "deadline": "2026-12-05T10:00:00"}, 90000, 1, 79, lot)               # 🔴 у заказчика
+tb.remember_cft(cono, 504, {"code": "Գ-3", "authority": "Գ դպրոց", "title_hy": "Գրատախտակներ", "ptype": "Supplies",
+                            "deadline": "2026-12-05T10:00:00"}, 90000, 0, None, lot)             # не в канале
+tb.remember_auction(cono, 49030, {"code": "Գ-ԷԱ-1", "authority": "«Գ դպրոց»", "title": "Գրատախտակների ձեռքբերում",
+                                  "ptype": "Ապրանք", "deadline": "2026-12-06T12:00:00", "auction_at": "2026-12-07T12:00:00"},
+                    90000, 1, lot, 1, 196)
+assert cono.execute("SELECT post_id, lots FROM cft WHERE rid=501").fetchone()[0] == 77
+oc = tb.outreach_candidates(cono, now_o)
+assert [(r["kind"], r["id"]) for r in oc] == [("tender", 501), ("auction", 49030)], [(r["kind"], r["id"]) for r in oc]
+assert oc[0]["post_url"] == "https://t.me/tenders_am/77" and oc[1]["post_url"] == "https://t.me/tenders_am/196"
+assert oc[0]["avg_bidders"] == 1.0 and oc[0]["history"] == 3 and oc[0]["price_total"] == 90000
+assert {f["name"] for f in oc[0]["firms"]} == {"Ա ՍՊԸ", "Բ ՍՊԸ"} and oc[0]["firms"][0]["email"] in ("a@x.am", "b@x.am")
+assert "eauction.armeps.am" in oc[1]["link"] and oc[1]["auction_at"] == "2026-12-07T12:00:00"
+# старые записи (до 25.11) без номера поста и лотов — подборка не падает
+c_old = tb.db_connect(":memory:"); c_old.execute("INSERT INTO cft(rid,code,authority,title_hy,ptype,deadline,posted) VALUES(1,'x','y','z','Supplies','2099-01-01',1)")
+assert tb.outreach_candidates(c_old) == []
+
 # --- тестовый запуск: отчёт, в канал ничего не уходит
 class TgResp:
     def __init__(self, js): self._js = js

@@ -176,9 +176,11 @@ def db_connect(path=DB_PATH):
         auction_at TEXT, min_lot_price INTEGER, posted INTEGER DEFAULT 0, seen_at TEXT);
     CREATE TABLE IF NOT EXISTS bidders(rid INTEGER, name TEXT, tin TEXT, PRIMARY KEY(rid, name));
     """)
-    for col in ("lots TEXT", "lots_count INTEGER", "reported INTEGER DEFAULT 0"):   # добавлено 24.11.2026
+    for table, col in (("auctions", "lots TEXT"), ("auctions", "lots_count INTEGER"),          # 24.11.2026
+                       ("auctions", "reported INTEGER DEFAULT 0"),
+                       ("auctions", "post_id INTEGER"), ("cft", "post_id INTEGER"), ("cft", "lots TEXT")):  # 25.11.2026
         try:
-            con.execute(f"ALTER TABLE auctions ADD COLUMN {col}")
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
         except sqlite3.OperationalError:
             pass
     return con
@@ -952,6 +954,10 @@ def send_telegram(cfg, text, session=None, chat=None):
     if r.status_code != 200:
         raise RuntimeError(f"Telegram ответил {r.status_code}: {r.text[:300]}")
     time.sleep(3)                       # не больше 20 сообщений в минуту в один канал
+    try:
+        return r.json()["result"]["message_id"]         # номер поста — для ссылки t.me/<канал>/<номер>
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------- jobs
@@ -1061,13 +1067,19 @@ def job_results(con, api, cfg):
     log(f"Итоги приёма заявок: проверено {len(tenders)}, отправлено {sent}")
 
 
-def remember_cft(con, rid, c=None, min_price=None, posted=0):
+def lots_json_of(lots):
+    return json.dumps([{"n": l["n"], "name": l.get("name") or "", "price": l.get("price")} for l in lots],
+                      ensure_ascii=False) if lots else None
+
+
+def remember_cft(con, rid, c=None, min_price=None, posted=0, post_id=None, lots=None):
     c = c or {}
     con.execute("INSERT OR IGNORE INTO cft(rid,code,authority,title_hy,title_ru,ptype,procedure,cpv,deadline,"
-                "published,norm,min_lot_price,posted,seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "published,norm,min_lot_price,posted,seen_at,post_id,lots) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (rid, c.get("code"), c.get("authority"), c.get("title_hy"), c.get("title_ru"), c.get("ptype"),
                  c.get("procedure"), ",".join(c.get("cpv", [])), c.get("deadline"), c.get("published"),
-                 norm_title(c.get("title_hy")), min_price, posted, dt.datetime.now().isoformat()))
+                 norm_title(c.get("title_hy")), min_price, posted, dt.datetime.now().isoformat(), post_id,
+                 lots_json_of(lots)))
     con.commit()
 
 
@@ -1123,13 +1135,13 @@ def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
         except Exception as e:
             log("  объявление не прочитано, попробую в следующий раз:", rid, repr(e))
             continue
-        posted = 0
+        posted, post_id = 0, None
         if ok:
             special = c.get("special", False)
             stats = authority_stats(con, c["authority"], goods_only=not special and ptype_key(c["ptype"]) == "goods")
             prev = failed_attempts(previous_attempts(con, c["authority"], c["title_hy"], rid))
             # в открытом канале — обычный пост; пометка 🔁 и прошлые попытки — только в закрытом
-            send_telegram(cfg, format_new_post(c, info, cfg, stats, [], special))
+            post_id = send_telegram(cfg, format_new_post(c, info, cfg, stats, [], special))
             if prev and cfg["PRIVATE_CHAT"]:
                 send_telegram(cfg, format_new_post(c, info, cfg, stats, prev, special), chat=cfg["PRIVATE_CHAT"])
             to = cfg.get("OWNER_CHAT") or cfg["PRIVATE_CHAT"]
@@ -1141,7 +1153,7 @@ def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
                 except Exception as e:
                     log("  список фирм не отправлен:", rid, repr(e)[:150])
             posted, sent = 1, sent + 1
-        remember_cft(con, rid, c, min_price, posted)
+        remember_cft(con, rid, c, min_price, posted, post_id, (info or {}).get("lots") if posted else None)
     if complete and not meta_get(con, "open_list"):
         meta_set(con, "open_list", dt.datetime.now().isoformat())
     log(f"Новые объявления: открытых на сайте {len(ids)}, отправлено {sent}"
@@ -1296,14 +1308,13 @@ def format_auction_post(a, info, cfg, stats):
     return "\n".join(lines)
 
 
-def remember_auction(con, tid, a=None, min_price=None, posted=0, lots=None, lots_count=None):
+def remember_auction(con, tid, a=None, min_price=None, posted=0, lots=None, lots_count=None, post_id=None):
     a = a or {}
-    lots_json = json.dumps([{"n": l["n"], "name": l.get("name") or "", "price": l.get("price")} for l in lots],
-                           ensure_ascii=False) if lots else None
     con.execute("INSERT OR IGNORE INTO auctions(tid,code,authority,title,ptype,deadline,auction_at,min_lot_price,posted,seen_at,"
-                "lots,lots_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "lots,lots_count,post_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (tid, a.get("code"), a.get("authority"), a.get("title"), a.get("ptype"), a.get("deadline"),
-                 a.get("auction_at"), min_price, posted, dt.datetime.now().isoformat(), lots_json, lots_count))
+                 a.get("auction_at"), min_price, posted, dt.datetime.now().isoformat(), lots_json_of(lots), lots_count,
+                 post_id))
     con.commit()
 
 
@@ -1330,10 +1341,10 @@ def job_auctions(con, api, cfg, limit=AUCTION_POSTS_PER_RUN, now=None):
         except Exception as e:
             log("  аукцион не прочитан, попробую в следующий раз:", r["tid"], repr(e)[:150])
             continue
-        posted = 0
+        posted, post_id = 0, None
         if ok:
             stats = authority_stats(con, a["authority"], goods_only=ptype_key(a["ptype"]) == "goods")
-            send_telegram(cfg, format_auction_post(a, info, cfg, stats))
+            post_id = send_telegram(cfg, format_auction_post(a, info, cfg, stats))
             to = cfg.get("OWNER_CHAT") or cfg["PRIVATE_CHAT"]
             if to:
                 try:
@@ -1345,7 +1356,7 @@ def job_auctions(con, api, cfg, limit=AUCTION_POSTS_PER_RUN, now=None):
                 except Exception as e:
                     log("  список фирм не отправлен:", r["tid"], repr(e)[:150])
             posted, sent = 1, sent + 1
-        remember_auction(con, r["tid"], a, min_price, posted, (info or {}).get("lots"), r.get("lots_count"))
+        remember_auction(con, r["tid"], a, min_price, posted, (info or {}).get("lots"), r.get("lots_count"), post_id)
     log(f"Электронные аукционы: открытых {len(rows)}, отправлено {sent}")
 
 
@@ -2130,6 +2141,74 @@ def cmd_find_channels(cfg):
     _summary("Каналы бота", report)
 
 
+# ---------------------------------------------------------------- подборка для рассылки фирмам (25.11.2026)
+# Закупки из открытого канала, у заказчика низкая конкуренция, до срока ещё есть время,
+# и под каждую — фирмы из реестра договоров с e-mail. Результат читает утренний запуск Claude,
+# который готовит черновики писем в Gmail Евы. В канал ничего не уходит.
+
+OUTREACH_MIN_DAYS = 4        # меньше 4 дней до срока — фирма не успеет подготовиться
+OUTREACH_MAX_TENDERS = 8
+
+
+def outreach_candidates(con, now=None, min_days=OUTREACH_MIN_DAYS, top=OUTREACH_MAX_TENDERS):
+    now = now or dt.datetime.now()
+    since = (now + dt.timedelta(days=min_days)).isoformat(timespec="seconds")
+    channel = (os.environ.get("TELEGRAM_CHANNEL") or "@tenders_am").lstrip("@")
+    rows = []
+    for rid, code, authority, title_hy, title_ru, ptype, deadline, lots, post_id in con.execute(
+            "SELECT rid, code, authority, title_hy, title_ru, ptype, deadline, lots, post_id FROM cft "
+            "WHERE posted=1 AND deadline>=?", (since,)):
+        rows.append({"kind": "tender", "id": rid, "code": code, "authority": authority, "title": title_hy,
+                     "title_ru": title_ru, "ptype": ptype, "deadline": deadline, "auction_at": None,
+                     "lots": json.loads(lots) if lots else [], "post_id": post_id,
+                     "link": cft_link(rid), "docs": docs_link(rid)})
+    for tid, code, authority, title, ptype, deadline, auction_at, lots, post_id in con.execute(
+            "SELECT tid, code, authority, title, ptype, deadline, auction_at, lots, post_id FROM auctions "
+            "WHERE posted=1 AND deadline>=?", (since,)):
+        rows.append({"kind": "auction", "id": tid, "code": code, "authority": authority, "title": title,
+                     "title_ru": None, "ptype": ptype, "deadline": deadline, "auction_at": auction_at,
+                     "lots": json.loads(lots) if lots else [], "post_id": post_id,
+                     "link": auction_link(tid), "docs": auction_zip_link(tid)})
+    out = []
+    for r in rows:
+        services = ptype_key(r["ptype"]) == "services"
+        st = authority_stats(con, r["authority"], goods_only=not services)
+        if not st or st["count"] < 3 or st["avg"] >= 2:
+            continue                      # только низкая конкуренция 🟢 и достаточно истории
+        texts = [l["name"] for l in r["lots"] if l.get("name")] + [r["title"] or ""]
+        firms = likely_suppliers(con, r["authority"], texts, services, top=20)
+        if not firms:
+            continue
+        r.update(services=services, avg_bidders=round(st["avg"], 2), history=st["count"],
+                 low_share=round(st["low"] / st["count"], 2),
+                 post_url=f"https://t.me/{channel}/{r['post_id']}" if r["post_id"] else None,
+                 price_total=sum(l["price"] or 0 for l in r["lots"]) or None,
+                 firms=[{k: f[k] for k in ("name", "tin", "email", "n", "same", "subject", "value", "signed")}
+                        for f in firms],
+                 past_bidders=authority_bidders(con, r["authority"], r["id"] if r["kind"] == "tender" else 0,
+                                                texts=texts))
+        out.append(r)
+    out.sort(key=lambda r: (r["avg_bidders"], -sum(1 for f in r["firms"] if f["email"] and not f["same"]),
+                            r["deadline"]))
+    return out[:top]
+
+
+def cmd_outreach(con):
+    cands = outreach_candidates(con)
+    data = json.dumps({"generated": dt.datetime.now().isoformat(timespec="seconds"), "tenders": cands},
+                      ensure_ascii=False, indent=1)
+    os.makedirs("data", exist_ok=True)
+    with open("data/outreach.json", "w", encoding="utf-8") as f:
+        f.write(data)
+    print("=====OUTREACH-JSON-BEGIN=====")
+    print(data)
+    print("=====OUTREACH-JSON-END=====")
+    _summary("Подборка для рассылки фирмам", [
+        f"{i}. {r['code']} · {r['authority']} · до {fmt_date(r['deadline'])} · ср. участников {r['avg_bidders']} · "
+        f"фирм {len(r['firms'])}" + (f" · {r['post_url']}" if r["post_url"] else "")
+        for i, r in enumerate(cands, 1)] or ["Подходящих закупок нет"])
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "run"
     cfg = load_settings()
@@ -2138,6 +2217,8 @@ def main(argv):
         if not cfg["CHAT_ID"]:
             sys.exit("Не заполнен канал TELEGRAM_CHANNEL.")
         sys.exit(0 if cmd_test(api, cfg) else 1)
+    if cmd == "outreach":                # только чтение памяти бота, Telegram не нужен
+        return cmd_outreach(db_connect())
     missing = [n for n, k in (("TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN"), ("TELEGRAM_CHANNEL", "CHAT_ID")) if not cfg[k]]
     if missing:
         sys.exit("Не заполнено: " + ", ".join(missing) + " (Settings → Secrets and variables → Actions).")
