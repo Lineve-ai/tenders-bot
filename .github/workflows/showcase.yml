@@ -6,13 +6,14 @@ name: Витрина канала
 #   find-channels — показать каналы, куда недавно добавили бота (нужно, чтобы узнать номер закрытого канала)
 #   cleanup       — удалить из открытого канала устаревшие посты (русские, 0–1 заявка, повторы, атомка)
 #   post          — опубликовать готовый пост из bot/posts/<post_file>
+#   send-file     — отправить файл из bot/files/<post_file> в закрытый канал (подпись — caption, ответом на reply_to)
 on:
   workflow_dispatch:
     inputs:
       action:
         description: "Что сделать"
         type: choice
-        options: [publish, edit, find-channels, cleanup, post]
+        options: [publish, edit, find-channels, cleanup, post, send-file]
         default: publish
       contact:
         description: "Контакт для заказов, например @username"
@@ -23,7 +24,15 @@ on:
         required: false
         default: "56"
       post_file:
-        description: "Файл поста в bot/posts (для post), например explain_01.txt"
+        description: "Файл поста в bot/posts (для post) или файл в bot/files (для send-file)"
+        required: false
+        default: ""
+      caption:
+        description: "Подпись к файлу (для send-file)"
+        required: false
+        default: ""
+      reply_to:
+        description: "Номер поста в закрытом канале, под которым положить файл (для send-file, можно пусто)"
         required: false
         default: ""
 
@@ -41,6 +50,8 @@ jobs:
       MESSAGE_ID: ${{ inputs.message_id }}
       KEEP_IDS: ${{ inputs.message_id }}
       POST_FILE: ${{ inputs.post_file }}
+      CAPTION: ${{ inputs.caption }}
+      REPLY_TO: ${{ inputs.reply_to }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -62,3 +73,6 @@ jobs:
       - name: Опубликовать пост
         if: ${{ inputs.action == 'post' }}
         run: python bot/tenderbot.py post
+      - name: Отправить файл в закрытый канал
+        if: ${{ inputs.action == 'send-file' }}
+        run: python bot/tenderbot.py send-file

@@ -447,6 +447,33 @@ tb.cmd_run(conp, tb.Armeps(FakeSession()), nopriv)
 assert len(private) == pn and len(sent) == n + 1 and sent[-1].startswith("🆕"), sent[n:]
 assert conp.execute("SELECT reported FROM results WHERE rid=98").fetchone() == (1,)
 
+# --- приглашение закупки без заявок: копия сохраняется при публикации и уходит в закрытый канал под пост 📭
+dbi = tempfile.mktemp(suffix=".db"); coni = tb.db_connect(dbi)
+tb.meta_set(coni, "open_list", "1"); tb.meta_set(coni, "backlog_1", "1")
+LIST75 = "".join(ROW.format(rid=r) for r in [101])
+tb.job_new(coni, tb.Armeps(FakeSession()), cfg)
+assert coni.execute("SELECT name, data FROM invitations WHERE rid=101").fetchone() == ("приглашение.docx", RU_DOCX)
+docs_sent, orig_send, orig_doc = [], tb.send_telegram, tb.send_document
+tb.send_telegram = lambda cfg_, text, session=None, chat=None: 777 if chat else None
+tb.send_document = lambda cfg_, chat, name, data, caption="", reply_to=None: docs_sent.append((chat, name, data, reply_to, caption))
+coni.execute("INSERT INTO invitations(rid,name,data,saved_at) VALUES(102,'x.docx',x'00',?)", (NOW.isoformat(),))
+coni.execute("INSERT INTO invitations(rid,name,data,saved_at) VALUES(103,'old.docx',x'00','2026-01-01T00:00:00')")
+BIDI = [{"id": "ti0", "armepsId": 101, "authorityName": "Ա", "code": "T-ԳՀԱՊՁԲ-26/1", "title": "ծաղկամաններ", "titleRu": "",
+         "titleEn": "", "state": "EVALUATION", "procedureType": RFQ, "tenderSubmissionDeadline": ms(NOW - dt.timedelta(hours=1))},
+        {"id": "ti1", "armepsId": 102, "authorityName": "Բ", "code": "T-ԳՀԱՊՁԲ-26/2", "title": "աթոռներ", "titleRu": "",
+         "titleEn": "", "state": "EVALUATION", "procedureType": RFQ, "tenderSubmissionDeadline": ms(NOW - dt.timedelta(hours=1))}]
+SUP["ti0"], SUP["ti1"] = [], [{"supplierName": "Ա ՍՊԸ"}]
+class InvBid(FakeSession):
+    def post(self, url, json=None, data=None, timeout=None):
+        if url.endswith("/list-tender"): return Resp(js={"status": 0, "data": BIDI})
+        return super().post(url, json=json, data=data, timeout=timeout)
+tb.job_results(coni, tb.Armeps(InvBid()), cfg)
+assert len(docs_sent) == 1 and docs_sent[0][:4] == ("-1009999", "приглашение.docx", RU_DOCX, 777), docs_sent
+assert "T-ԳՀԱՊՁԲ-26/1" in docs_sent[0][4]
+# отправленная копия, закупка с заявкой и слишком старая копия удалены
+assert coni.execute("SELECT COUNT(*) FROM invitations").fetchone()[0] == 0
+tb.send_telegram, tb.send_document = orig_send, orig_doc
+
 # --- лимит первого запуска: из 8 подходящих публикуются 5, остальные запоминаются
 for r in range(201, 209):
     PAGES[r] = PAGES[102]; DOCS[r] = DOCS[102]

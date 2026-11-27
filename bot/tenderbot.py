@@ -175,6 +175,7 @@ def db_connect(path=DB_PATH):
         tid INTEGER PRIMARY KEY, code TEXT, authority TEXT, title TEXT, ptype TEXT, deadline TEXT,
         auction_at TEXT, min_lot_price INTEGER, posted INTEGER DEFAULT 0, seen_at TEXT);
     CREATE TABLE IF NOT EXISTS bidders(rid INTEGER, name TEXT, tin TEXT, PRIMARY KEY(rid, name));
+    CREATE TABLE IF NOT EXISTS invitations(rid INTEGER PRIMARY KEY, name TEXT, data BLOB, saved_at TEXT);
     """)
     for table, col in (("auctions", "lots TEXT"), ("auctions", "lots_count INTEGER"),          # 24.11.2026
                        ("auctions", "reported INTEGER DEFAULT 0"),
@@ -729,7 +730,7 @@ def parse_c4t(xml_bytes):
 
 def analyse_documents(api, rid):
     """Смета по лотам, срок поставки, обеспечение и список документов из файлов объявления."""
-    info = {"lots": [], "term": None, "contract_guarantee": None, "docs_needed": []}
+    info = {"lots": [], "term": None, "contract_guarantee": None, "docs_needed": [], "invitation": None}
     docs = api.cft_documents(rid)
     for d in docs:
         if d["name"].lower().startswith("c4t_"):
@@ -740,9 +741,10 @@ def analyse_documents(api, rid):
             break
     for d in choose_invitations(docs):
         try:
-            data = api.download(d["id"])
-            if d["name"].lower().endswith(".doc"):
-                data = doc_to_docx(data)
+            raw = api.download(d["id"])
+            if not info["invitation"]:
+                info["invitation"] = (d["name"], raw)    # копия файла: после отмены закупки armeps его не отдаёт
+            data = doc_to_docx(raw) if d["name"].lower().endswith(".doc") else raw
             tables, text = docx_tables_and_text(data)
             parsed = parse_invitation(tables, text)
         except Exception as e:
@@ -750,6 +752,7 @@ def analyse_documents(api, rid):
             continue
         if parsed["lots"]:
             info.update(parsed)
+            info["invitation"] = (d["name"], raw)        # сохраняем то приглашение, из которого прочитаны лоты
             break
     return info
 
@@ -960,6 +963,65 @@ def send_telegram(cfg, text, session=None, chat=None):
         return None
 
 
+def send_document(cfg, chat, name, data, caption="", reply_to=None):
+    """Отправляет файл в Telegram (до 50 МБ), ответом на пост reply_to, если он указан."""
+    fields = {"chat_id": chat, "caption": caption[:1000], "parse_mode": "HTML"}
+    if reply_to:
+        fields["reply_to_message_id"] = reply_to
+        fields["allow_sending_without_reply"] = "true"
+    for attempt in (1, 2, 3):
+        r = requests.post(f"https://api.telegram.org/bot{cfg['TELEGRAM_TOKEN']}/sendDocument",
+                          data=fields, files={"document": (name, data)}, timeout=120)
+        if r.status_code == 429 and attempt < 3:
+            try:
+                wait = int(r.json().get("parameters", {}).get("retry_after", 30))
+            except Exception:
+                wait = 30
+            time.sleep(min(wait, 120) + 1)
+            continue
+        break
+    if r.status_code != 200:
+        raise RuntimeError(f"Telegram ответил {r.status_code}: {r.text[:300]}")
+    time.sleep(3)
+
+
+# ---------------------------------------------------------------- приглашения закупок без заявок
+# armeps закрывает документы отменённой закупки (видны только после входа). Поэтому приглашение,
+# скачанное при публикации, бот хранит у себя до итогов. Если заявок не было (закупку почти наверняка
+# объявят снова), файл уходит в закрытый канал под постом «📭»; в остальных случаях копия удаляется.
+INVITATION_KEEP_DAYS = 60       # дольше этого копию не держим, даже если итогов так и не увидели
+
+
+def save_invitation(con, rid, info):
+    inv = (info or {}).get("invitation")
+    if not inv or not inv[1]:
+        return
+    con.execute("INSERT OR REPLACE INTO invitations(rid,name,data,saved_at) VALUES(?,?,?,?)",
+                (rid, inv[0], inv[1], dt.datetime.now().isoformat()))
+    con.commit()
+
+
+def send_saved_invitation(con, cfg, rid, code, reply_to):
+    row = con.execute("SELECT name, data FROM invitations WHERE rid=?", (rid,)).fetchone()
+    if not row:
+        return False
+    name = row[0] or f"hraver_{rid}.docx"
+    send_document(cfg, cfg["PRIVATE_CHAT"], name, row[1],
+                  f"📄 Հրավերը՝ {esc(code)} (պահպանված պատճեն․ չեղարկված գնման փաստաթղթերը armeps-ում փակ են)",
+                  reply_to)
+    con.execute("DELETE FROM invitations WHERE rid=?", (rid,))
+    con.commit()
+    return True
+
+
+def prune_invitations(con, now=None):
+    """Удаляет копии, которые больше не нужны: заявки по закупке были (повтора не ждём) или копия старая."""
+    now = now or dt.datetime.now()
+    old = (now - dt.timedelta(days=INVITATION_KEEP_DAYS)).isoformat()
+    con.execute("DELETE FROM invitations WHERE saved_at<? OR rid IN (SELECT rid FROM results WHERE n_bidders>0)", (old,))
+    con.commit()
+
+
 # ---------------------------------------------------------------- jobs
 
 def is_services_code(code):
@@ -1059,11 +1121,17 @@ def job_results(con, api, cfg):
             continue
         stats = authority_stats(con, r["authority_raw"], r["rid"], goods_only=not special and bool(r["goods"]))
         prev = failed_attempts(previous_attempts(con, r["authority_raw"], r["title"], r["rid"]))
-        send_telegram(cfg, format_result_post(r, title, stats, prev, cheapest, special), chat=cfg["PRIVATE_CHAT"])
+        msg_id = send_telegram(cfg, format_result_post(r, title, stats, prev, cheapest, special), chat=cfg["PRIVATE_CHAT"])
         con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
         con.commit()
         sent += 1
+        if r["n_bidders"] == 0:
+            try:
+                send_saved_invitation(con, cfg, r["rid"], r["code"], msg_id)
+            except Exception as e:
+                log("  приглашение не отправлено:", r["rid"], repr(e)[:150])
     con.commit()
+    prune_invitations(con)
     log(f"Итоги приёма заявок: проверено {len(tenders)}, отправлено {sent}")
 
 
@@ -1153,6 +1221,7 @@ def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
                 except Exception as e:
                     log("  список фирм не отправлен:", rid, repr(e)[:150])
             posted, sent = 1, sent + 1
+            save_invitation(con, rid, info)
         remember_cft(con, rid, c, min_price, posted, post_id, (info or {}).get("lots") if posted else None)
     if complete and not meta_get(con, "open_list"):
         meta_set(con, "open_list", dt.datetime.now().isoformat())
@@ -2118,6 +2187,21 @@ def cmd_post(cfg):
         sys.exit(1)
 
 
+def cmd_send_file(cfg):
+    """Отправляет файл из bot/files/<POST_FILE> в закрытый канал (например, приглашение отменённой закупки)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    name = (os.environ.get("POST_FILE") or "").strip()
+    if not re.fullmatch(r"[\w.-]+", name) or not os.path.isfile(os.path.join(here, "files", name)):
+        sys.exit("Укажите имя файла из bot/files, например Hraver_26-80.docx")
+    if not cfg["PRIVATE_CHAT"]:
+        sys.exit("Не задан закрытый канал (bot/private_channel.txt)")
+    reply = (os.environ.get("REPLY_TO") or "").strip()
+    with open(os.path.join(here, "files", name), "rb") as f:
+        send_document(cfg, cfg["PRIVATE_CHAT"], name, f.read(), (os.environ.get("CAPTION") or "").strip(),
+                      int(reply) if reply.isdigit() else None)
+    _summary("Файл в закрытый канал", [f"✅ Отправлен {name}"])
+
+
 def cmd_find_channels(cfg):
     """Показывает каналы, куда бота недавно добавили или где недавно писали (Telegram хранит это 24 часа)."""
     hook = telegram_call(cfg, "getWebhookInfo")
@@ -2232,6 +2316,8 @@ def main(argv):
         return cmd_cleanup(cfg)
     if cmd == "post":
         return cmd_post(cfg)
+    if cmd == "send-file":
+        return cmd_send_file(cfg)
     if cmd == "run":
         con = db_connect()
         sys.exit(0 if cmd_run(con, api, cfg) else 1)
