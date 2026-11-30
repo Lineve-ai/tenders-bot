@@ -447,6 +447,13 @@ tb.cmd_run(conp, tb.Armeps(FakeSession()), nopriv)
 assert len(private) == pn and len(sent) == n + 1 and sent[-1].startswith("🆕"), sent[n:]
 assert conp.execute("SELECT reported FROM results WHERE rid=98").fetchone() == (1,)
 
+# --- опасные и медицинские отходы (нужна лицензия) не публикуются
+assert tb.licensed_waste(["90521300/502"])
+assert tb.licensed_waste([], "բժշկական թափոնների դուրսբերման և վնասազերծման ծառայություններ")
+assert tb.licensed_waste("", "Вывоз медицинских отходов")
+assert not tb.licensed_waste(["90511000"], "կենցաղային թափոնների հավաքում")
+assert not tb.licensed_waste(["39831246/502"], "Ավտոմեքենաների լվացման ծառայություններ")
+
 # --- приглашение закупки без заявок: копия сохраняется при публикации и уходит в закрытый канал под пост 📭
 dbi = tempfile.mktemp(suffix=".db"); coni = tb.db_connect(dbi)
 tb.meta_set(coni, "open_list", "1"); tb.meta_set(coni, "backlog_1", "1")

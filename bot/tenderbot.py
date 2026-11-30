@@ -1109,6 +1109,7 @@ def job_results(con, api, cfg):
         cheapest = c[2] if c else None
         if not special:
             if any(cpv.startswith(x) for x in cfg["EXCLUDE_CPV"]) or \
+                    licensed_waste(cpv, r["title"], title) or \
                     (not cpv and FOOD_FUEL_MED.search(r["title"] + " " + title)):
                 con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
                 continue
@@ -1165,7 +1166,8 @@ def check_cft(api, cfg, rid):
         suitable = bool(is_open)        # атомная станция: товары, услуги и работы, любая цена
     else:
         suitable = bool(is_open and kind_ok(c["ptype"])
-                        and not any(code.startswith(x) for code in c["cpv"] for x in cfg["EXCLUDE_CPV"]))
+                        and not any(code.startswith(x) for code in c["cpv"] for x in cfg["EXCLUDE_CPV"])
+                        and not licensed_waste(c["cpv"], c.get("title_hy"), c.get("title_ru")))
     if not suitable:
         return c, None, None, False
     info = analyse_documents(api, rid)
@@ -1320,6 +1322,19 @@ def auction_invitation_info(data):
     return info
 
 
+# Вывоз и обезвреживание опасных (в т.ч. медицинских) отходов: нужна лицензия на опасные отходы,
+# в Армении таких исполнителей фактически двое — новичкам и для помощи с документами не подходит (решение Евы 30.11).
+LICENSED_WASTE_CPV = ("9052",)          # 90520000 — радиоактивные, токсичные, медицинские и опасные отходы
+LICENSED_WASTE = re.compile(r"(բժշկական|վտանգավոր|կենսաբանական)\s+թափոն|թափոնների\s+(?:\S+\s+){0,4}?վնասազերծ"
+                            r"|медицинск\w*\s+отход|опасн\w*\s+отход|medical\s+waste|hazardous\s+waste", re.I)
+
+
+def licensed_waste(cpv, *titles):
+    codes = cpv if isinstance(cpv, (list, tuple)) else [x for x in re.split(r"[,;\s]+", cpv or "") if x]
+    return any(str(c).startswith(LICENSED_WASTE_CPV) for c in codes) or \
+        any(t and LICENSED_WASTE.search(t) for t in titles)
+
+
 def auction_skipped_by_subject(cfg, a, info):
     """Топливо и медицина: по названиям лотов (название закупки содержит имя заказчика — «բժշկական կենտրոն»)
     и по кодам CPV из приглашения."""
@@ -1327,7 +1342,9 @@ def auction_skipped_by_subject(cfg, a, info):
     hit = sum(1 for n in names if AUCTION_SKIP.search(n))
     cpv = info.get("cpv") or []
     bad_cpv = sum(1 for c in cpv if any(c.startswith(x) for x in cfg["EXCLUDE_CPV"]))
-    return hit * 2 >= len(names) or (cpv and bad_cpv * 2 > len(cpv))
+    waste = sum(1 for n in names if licensed_waste([], n))
+    return hit * 2 >= len(names) or (cpv and bad_cpv * 2 > len(cpv)) or waste * 2 >= len(names) \
+        or licensed_waste(cpv, a["title"])
 
 
 def check_auction(api, cfg, row, now=None):
