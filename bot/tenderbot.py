@@ -176,6 +176,8 @@ def db_connect(path=DB_PATH):
         auction_at TEXT, min_lot_price INTEGER, posted INTEGER DEFAULT 0, seen_at TEXT);
     CREATE TABLE IF NOT EXISTS bidders(rid INTEGER, name TEXT, tin TEXT, PRIMARY KEY(rid, name));
     CREATE TABLE IF NOT EXISTS invitations(rid INTEGER PRIMARY KEY, name TEXT, data BLOB, saved_at TEXT);
+    CREATE TABLE IF NOT EXISTS auction_history(tid INTEGER PRIMARY KEY, authority TEXT, norm TEXT, deadline TEXT,
+        n_bidders INTEGER, state TEXT);
     """)
     for table, col in (("auctions", "lots TEXT"), ("auctions", "lots_count INTEGER"),          # 24.11.2026
                        ("auctions", "reported INTEGER DEFAULT 0"),
@@ -771,13 +773,20 @@ def authority_stats(con, authority, exclude_rid=0, goods_only=True):
             "what": "ապրանքների գնումներ" if goods_only else "գնումներ"}
 
 
-def previous_attempts(con, authority, title_hy, rid):
-    return con.execute(
-        "SELECT deadline, n_bidders, state FROM results WHERE authority=? AND norm=? AND rid<>? ORDER BY deadline",
-        (norm_authority(authority), norm_title(title_hy), rid)).fetchall()
+def previous_attempts(con, authority, title_hy, rid, tid=None):
+    """Прошлые закупки и электронные аукционы того же заказчика с тем же названием (12.12.2026: и аукционы)."""
+    key = (norm_authority(authority), norm_title(title_hy))
+    rows = con.execute("SELECT deadline, n_bidders, state FROM results WHERE authority=? AND norm=? AND rid<>?",
+                       key + (rid,)).fetchall()
+    rows += con.execute("SELECT deadline, n_bidders, state FROM auction_history WHERE authority=? AND norm=? AND tid<>? "
+                        "AND state<>'UNKNOWN'",
+                        key + (tid if tid is not None else -1,)).fetchall()
+    return sorted(rows, key=lambda r: r[0] or "")
 
 
-STATE_HY = {"COMPLETED": "պայմանագիրը կնքված է", "CANCELLED": "չեղարկված", "EVALUATION": "գնահատման փուլում"}
+STATE_HY = {"COMPLETED": "պայմանագիրը կնքված է", "CANCELLED": "չեղարկված", "EVALUATION": "գնահատման փուլում",
+            "AUCTION_FAILED": "աճուրդը չի կայացել", "AUCTION_PARTIAL": "աճուրդ, որոշ չափաբաժիններում հայտ չկար",
+            "AUCTION_HELD": "աճուրդը կայացել է", "AUCTION_CANCELLED": "աճուրդը չեղարկված է"}
 
 
 # ---------------------------------------------------------------- messages
@@ -802,7 +811,7 @@ def failed_attempts(prev):
     Если одинаковых названий много, это шаблонное название (так делает Минобороны), а не повтор."""
     if len(prev) >= 4:
         return []
-    return [p for p in prev if p[1] == 0 or p[2] == "CANCELLED"]
+    return [p for p in prev if p[1] == 0 or p[2] in ("CANCELLED", "AUCTION_CANCELLED")]
 
 
 def history_lines(stats, prev):
@@ -814,7 +823,8 @@ def history_lines(stats, prev):
     if prev:
         out.append("Այս գնման նախորդ փորձերը՝")
         for d, n, st in prev[-4:]:
-            out.append(f"• {fmt_date(d)[:10]} — հայտեր՝ {n}, {STATE_HY.get(st, st.lower())}")
+            bids = f"հայտեր՝ {n}, " if n is not None else ""
+            out.append(f"• {fmt_date(d)[:10]} — {bids}{STATE_HY.get(st, (st or '').lower())}")
     return out
 
 
@@ -1377,18 +1387,19 @@ def check_auction(api, cfg, row, now=None):
 AUCTION_DOCS = ["Մասնակցության դիմում-հայտարարություն (մինչև վերջնաժամկետը)", "Գնային առաջարկ՝ աճուրդի ժամանակ"]
 
 
-def format_auction_post(a, info, cfg, stats):
+def format_auction_post(a, info, cfg, stats, prev=()):
     services = ptype_key(a.get("ptype")) == "services"
     c = {"rid": a["tid"], "authority": a["authority"], "title_hy": a["title"], "code": a["code"],
          "deadline": a["deadline"], "ptype": a["ptype"], "cpv": info.get("cpv") or []}
     kind = "ԾԱՌԱՅՈՒԹՅՈՒՆՆԵՐ" if services else "ԱՊՐԱՆՔՆԵՐ"
-    lines = [f"🔨 <b>ԷԼԵԿՏՐՈՆԱՅԻՆ ԱՃՈՒՐԴ · {kind}</b>", "", f"<b>{esc(a['authority'])}</b>", esc(a["title"]),
+    head = f"🔁 <b>ԿՐԿՆԱԿԻ ՀԱՅՏԱՐԱՐՎԱԾ ԱՃՈՒՐԴ · {kind}</b>" if prev else f"🔨 <b>ԷԼԵԿՏՐՈՆԱՅԻՆ ԱՃՈՒՐԴ · {kind}</b>"
+    lines = [head, "", f"<b>{esc(a['authority'])}</b>", esc(a["title"]),
              f"Ծածկագիր՝ {esc(a['code'])}",
              f"Դիմումների ընդունման վերջնաժամկետ՝ <b>{fmt_date(a['deadline'])}</b>"]
     if a.get("auction_at"):
         lines.append(f"Աճուրդ՝ <b>{fmt_date(a['auction_at'])}</b> (գինը նվազեցվում է աճուրդի ընթացքում)")
     # заявка — это դիմում-հայտարարություն; цену предлагают на самом аукционе
-    lines += [""] + post_middle(c, dict(info, docs_needed=AUCTION_DOCS, clauses={}), cfg, stats, [])
+    lines += [""] + post_middle(c, dict(info, docs_needed=AUCTION_DOCS, clauses={}), cfg, stats, list(prev))
     lines += ["", f'🔗 <a href="{auction_link(a["tid"])}">Աճուրդը eauction.armeps.am-ում</a>',
               f'📄 <a href="{auction_zip_link(a["tid"])}">Հրավերը և տեխնիկական բնութագիրը (zip)</a>']
     return "\n".join(lines)
@@ -1431,6 +1442,10 @@ def job_auctions(con, api, cfg, limit=AUCTION_POSTS_PER_RUN, now=None):
         if ok:
             stats = authority_stats(con, a["authority"], goods_only=ptype_key(a["ptype"]) == "goods")
             post_id = send_telegram(cfg, format_auction_post(a, info, cfg, stats))
+            # повторное объявление (раньше сорвалось как аукцион или обычная закупка) — пометка 🔁 только в закрытом
+            prev = failed_attempts(previous_attempts(con, a["authority"], a["title"], -1, tid=r["tid"]))
+            if prev and cfg["PRIVATE_CHAT"]:
+                send_telegram(cfg, format_auction_post(a, info, cfg, stats, prev), chat=cfg["PRIVATE_CHAT"])
             to = cfg.get("OWNER_CHAT") or cfg["PRIVATE_CHAT"]
             if to:
                 try:
@@ -1447,6 +1462,51 @@ def job_auctions(con, api, cfg, limit=AUCTION_POSTS_PER_RUN, now=None):
 
 
 AUCTION_RESULT_DAYS = 14     # сколько дней после срока заявок ждать, пока таблица заявок станет видна
+AUCTION_HISTORY_BACKFILL = 15  # сколько старых аукционов за запуск дописывать в историю (тех, что прошли до 12.12)
+
+
+def remember_auction_outcome(con, tid, authority, title, deadline, d, cfg, lots_json=None, lots_count=None):
+    """История аукциона для поиска повторов: сорвался (0 заявок хотя бы в одном лоте), отменён или прошёл.
+    Возвращает False, если итог ещё не виден (таблица заявок скрыта)."""
+    if d["status"] == "Չեղարկված":
+        n, state = None, "AUCTION_CANCELLED"
+    elif d["status"] == "Չկայացած":
+        n, state = 0, "AUCTION_FAILED"
+    elif d["bids"] is None:
+        return False
+    else:
+        lots = json.loads(lots_json) if lots_json else []
+        nums = [l["n"] for l in lots if l.get("price") is None or l["price"] <= cfg["MAX_LOT_PRICE"]] or \
+            [l["n"] for l in lots] or list(range(1, (lots_count or 0) + 1)) or sorted({b["lot"] for b in d["bids"]})
+        valid = [len({b["name"] for b in d["bids"] if b["lot"] == n and not b["rejected"]}) for n in nums] or [0]
+        n = min(valid)
+        state = "AUCTION_PARTIAL" if n == 0 and max(valid) > 0 else ("AUCTION_FAILED" if n == 0 else "AUCTION_HELD")
+    con.execute("INSERT OR REPLACE INTO auction_history(tid,authority,norm,deadline,n_bidders,state) VALUES(?,?,?,?,?,?)",
+                (tid, norm_authority(authority), norm_title(title), deadline, n, state))
+    return True
+
+
+def job_auction_history_backfill(con, api, cfg, limit=AUCTION_HISTORY_BACKFILL):
+    """Аукционы, итоги которых бот разобрал до 12.12.2026, дописываются в историю понемногу."""
+    rows = con.execute("SELECT tid, authority, title, deadline, lots, lots_count FROM auctions a "
+                       "WHERE posted=1 AND reported>0 AND NOT EXISTS (SELECT 1 FROM auction_history h WHERE h.tid=a.tid) "
+                       "ORDER BY deadline DESC LIMIT ?", (limit,)).fetchall()
+    added = 0
+    for tid, authority, title, deadline, lots_json, lots_count in rows:
+        try:
+            d = api.auction_details(tid)
+        except Exception as e:
+            log("  история аукциона не прочитана:", tid, repr(e)[:120])
+            continue
+        if remember_auction_outcome(con, tid, authority, title, deadline, d, cfg, lots_json, lots_count):
+            added += 1
+        else:
+            con.execute("INSERT OR IGNORE INTO auction_history(tid,authority,norm,deadline,n_bidders,state) "
+                        "VALUES(?,?,?,?,NULL,'UNKNOWN')", (tid, norm_authority(authority), norm_title(title), deadline))
+            # итог уже не виден — запоминаем как неизвестный, чтобы не проверять снова
+    con.commit()
+    if rows:
+        log(f"История аукционов: проверено {len(rows)}, записано {added}")
 
 
 def job_auction_results(con, api, cfg, now=None):
@@ -1465,6 +1525,7 @@ def job_auction_results(con, api, cfg, now=None):
             log("  итоги аукциона не прочитаны, попробую позже:", tid, repr(e)[:120])
             continue
         failed = d["status"] == "Չկայացած"
+        remember_auction_outcome(con, tid, authority, title, deadline, d, cfg, lots_json, lots_count)
         if d["status"] == "Չեղարկված" or not cfg["PRIVATE_CHAT"]:
             con.execute("UPDATE auctions SET reported=2 WHERE tid=?", (tid,))
             continue
@@ -1775,6 +1836,7 @@ def cmd_run(con, api, cfg):
                       ("договоры", lambda: job_contracts(con, api)),
                       ("аукционы", lambda: job_auctions(con, api, cfg)),
                       ("итоги аукционов", lambda: job_auction_results(con, api, cfg)),
+                      ("история аукционов", lambda: job_auction_history_backfill(con, api, cfg)),
                       ("новые", lambda: job_new(con, api, cfg,
                                                 FIRST_RUN_POSTS if first_new else MAX_POSTS_PER_RUN, first_new))):
         try:

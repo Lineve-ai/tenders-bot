@@ -723,6 +723,23 @@ assert "• 1. գրասենյակային սեղան (500 000 դրամ) — հա
 tb.job_auction_results(cona, tb.Armeps(FakeSession()), cfg)
 assert len(private) == 2                                          # повторно не отправляется
 
+# 12.12.2026: история аукционов и пометка 🔁 у повторно объявленных аукционов
+assert cona.execute("SELECT n_bidders, state FROM auction_history WHERE tid=901").fetchone() == (1, "AUCTION_HELD")
+assert cona.execute("SELECT n_bidders, state FROM auction_history WHERE tid=906").fetchone() == (0, "AUCTION_FAILED")
+AUCTION_LIST.append((907, "ԳԲԿ-ԷԱՃԱՊՁԲ-26/9", AUCTION_LIST[5][2], 1, "Հրապարակված", D10))
+AUCTION_PAGES[907] = auction_page(AUCTION_LIST[6][1], AUCTION_LIST[6][2], "Գյումրու բժշկական կենտրոն ՓԲԸ", "Ապրանք",
+                                  D10, A11, lots=[(1, "գրասենյակային սեղան", "500000")])
+sent.clear(); private.clear()
+tb.job_auctions(cona, tb.Armeps(FakeSession()), cfg)
+assert len(sent) == 1 and sent[0].startswith("🔨"), sent                  # в открытом канале — обычный пост
+rp = [x for x in private if x.startswith("🔁")]
+assert len(rp) == 1 and rp[0].startswith("🔁 <b>ԿՐԿՆԱԿԻ ՀԱՅՏԱՐԱՐՎԱԾ ԱՃՈՒՐԴ · ԱՊՐԱՆՔՆԵՐ</b>"), private
+assert "Այս գնման նախորդ փորձերը՝" in rp[0] and "հայտեր՝ 0, աճուրդը չի կայացել" in rp[0], rp[0]
+# старые аукционы (разобранные до 12.12) дописываются в историю
+cona.execute("DELETE FROM auction_history WHERE tid=906")
+tb.job_auction_history_backfill(cona, tb.Armeps(FakeSession()), cfg)
+assert cona.execute("SELECT state FROM auction_history WHERE tid=906").fetchone() == ("AUCTION_FAILED",)
+
 # аукционы в пятничной подборке
 conw = tb.db_connect(tempfile.mktemp(suffix=".db"))
 for i in range(3):
