@@ -181,7 +181,8 @@ def db_connect(path=DB_PATH):
     """)
     for table, col in (("auctions", "lots TEXT"), ("auctions", "lots_count INTEGER"),          # 24.11.2026
                        ("auctions", "reported INTEGER DEFAULT 0"),
-                       ("auctions", "post_id INTEGER"), ("cft", "post_id INTEGER"), ("cft", "lots TEXT")):  # 25.11.2026
+                       ("auctions", "post_id INTEGER"), ("cft", "post_id INTEGER"), ("cft", "lots TEXT"),  # 25.11.2026
+                       ("auctions", "checked_at TEXT")):                                                     # 21.12.2026
         try:
             con.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
         except sqlite3.OperationalError:
@@ -446,12 +447,24 @@ class Armeps:
                         params={"documentId": doc_id, "resourceId": "null"}).content
 
     # --- электронные аукционы (eauction.armeps.am)
+    eauction_down = False      # площадка аукционов не ответила в этом запуске — дальше её не трогаем
+
+    def _eauction(self, url):
+        if self.eauction_down:
+            raise requests.ConnectionError("площадка аукционов не отвечала в этом запуске")
+        try:
+            return self._request(self.s.get, url)
+        except Exception as e:
+            if is_site_outage(e):
+                self.eauction_down = True
+            raise
+
     def auction_list(self, now=None, max_pages=40):
         """Аукционы с ещё не закончившимся приёмом заявок (список отсортирован по сроку, поздние первыми)."""
         now = now or dt.datetime.now()
         out = []
         for page in range(max_pages):
-            h = self._request(self.s.get, f"{EAUCTION}/hy/public/tender/by_end_bid_time/2/start/{page}").text
+            h = self._eauction(f"{EAUCTION}/hy/public/tender/by_end_bid_time/2/start/{page}").text
             rows = parse_auction_list(h)
             out += rows
             if not rows or rows[-1]["deadline"] < now.isoformat(timespec="seconds"):
@@ -459,10 +472,10 @@ class Armeps:
         return [r for r in out if r["deadline"] >= now.isoformat(timespec="seconds")]
 
     def auction_details(self, tid):
-        return parse_auction_details(self._request(self.s.get, auction_link(tid)).text)
+        return parse_auction_details(self._eauction(auction_link(tid)).text)
 
     def auction_invitation(self, tid):
-        return self._request(self.s.get, auction_zip_link(tid)).content
+        return self._eauction(auction_zip_link(tid)).content
 
     # --- итоги приёма заявок
     def bid_report(self, d_from, d_to):
@@ -1437,6 +1450,8 @@ def job_auctions(con, api, cfg, limit=AUCTION_POSTS_PER_RUN, now=None):
             a, info, min_price, ok = check_auction(api, cfg, r, now)
         except Exception as e:
             log("  аукцион не прочитан, попробую в следующий раз:", r["tid"], repr(e)[:150])
+            if api.eauction_down:
+                break
             continue
         posted, post_id = 0, None
         if ok:
@@ -1461,6 +1476,7 @@ def job_auctions(con, api, cfg, limit=AUCTION_POSTS_PER_RUN, now=None):
     log(f"Электронные аукционы: открытых {len(rows)}, отправлено {sent}")
 
 
+AUCTION_RECHECK_HOURS = 2    # итоги одного аукциона проверяются не чаще (экономия времени запуска)
 AUCTION_RESULT_DAYS = 14     # сколько дней после срока заявок ждать, пока таблица заявок станет видна
 AUCTION_HISTORY_BACKFILL = 15  # сколько старых аукционов за запуск дописывать в историю (тех, что прошли до 12.12)
 
@@ -1497,6 +1513,8 @@ def job_auction_history_backfill(con, api, cfg, limit=AUCTION_HISTORY_BACKFILL):
             d = api.auction_details(tid)
         except Exception as e:
             log("  история аукциона не прочитана:", tid, repr(e)[:120])
+            if api.eauction_down:
+                break
             continue
         if remember_auction_outcome(con, tid, authority, title, deadline, d, cfg, lots_json, lots_count):
             added += 1
@@ -1513,17 +1531,25 @@ def job_auction_results(con, api, cfg, now=None):
     """Итоги аукционов, вышедших в канал: лоты с 0–1 заявкой — в «Տենդեր PRO».
     Отклонённые заявки («Մերժված») не считаются."""
     now = now or dt.datetime.now()
+    if api.eauction_down:
+        log("Итоги аукционов: площадка аукционов не отвечает — в следующий запуск")
+        return
     rows = con.execute("SELECT tid, code, authority, title, ptype, deadline, auction_at, lots, lots_count FROM auctions "
-                       "WHERE posted=1 AND reported=0 AND deadline<? AND deadline>?",
+                       "WHERE posted=1 AND reported=0 AND deadline<? AND deadline>? AND (checked_at IS NULL OR checked_at<?)",
                        ((now - dt.timedelta(minutes=30)).isoformat(timespec="seconds"),
-                        (now - dt.timedelta(days=AUCTION_RESULT_DAYS)).isoformat(timespec="seconds"))).fetchall()
+                        (now - dt.timedelta(days=AUCTION_RESULT_DAYS)).isoformat(timespec="seconds"),
+                        (now - dt.timedelta(hours=AUCTION_RECHECK_HOURS)).isoformat(timespec="seconds"))).fetchall()
     sent = 0
     for tid, code, authority, title, ptype, deadline, auction_at, lots_json, lots_count in rows:
         try:
             d = api.auction_details(tid)
         except Exception as e:
+            if api.eauction_down:
+                log("  площадка аукционов не отвечает — остальные итоги в следующий запуск:", repr(e)[:120])
+                break
             log("  итоги аукциона не прочитаны, попробую позже:", tid, repr(e)[:120])
             continue
+        con.execute("UPDATE auctions SET checked_at=? WHERE tid=?", (now.isoformat(timespec="seconds"), tid))
         failed = d["status"] == "Չկայացած"
         remember_auction_outcome(con, tid, authority, title, deadline, d, cfg, lots_json, lots_count)
         if d["status"] == "Չեղարկված" or not cfg["PRIVATE_CHAT"]:
@@ -1833,12 +1859,13 @@ def cmd_run(con, api, cfg):
     first_new = con.execute("SELECT COUNT(*) FROM cft").fetchone()[0] == 0
     bug, site_down = False, False
     for name, job in (("итоги", lambda: job_results(con, api, cfg)),
+                      ("новые", lambda: job_new(con, api, cfg,
+                                                FIRST_RUN_POSTS if first_new else MAX_POSTS_PER_RUN, first_new)),
                       ("договоры", lambda: job_contracts(con, api)),
+                      # площадка аукционов отдельная и часто не отвечает — её задачи последними
                       ("аукционы", lambda: job_auctions(con, api, cfg)),
                       ("итоги аукционов", lambda: job_auction_results(con, api, cfg)),
-                      ("история аукционов", lambda: job_auction_history_backfill(con, api, cfg)),
-                      ("новые", lambda: job_new(con, api, cfg,
-                                                FIRST_RUN_POSTS if first_new else MAX_POSTS_PER_RUN, first_new))):
+                      ("история аукционов", lambda: job_auction_history_backfill(con, api, cfg))):
         try:
             job()
         except Exception as e:

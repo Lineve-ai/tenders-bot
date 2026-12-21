@@ -718,10 +718,31 @@ assert "Մնացած 1 չափաբաժնում՝ 2 և ավելի հայտ" in r  
 AUCTION_PAGES[906] = auction_page(AUCTION_LIST[5][1], AUCTION_LIST[5][2], "Գյումրու բժշկական կենտրոն ՓԲԸ", "Ապրանք",
                                   PAST, A_PAST, status="Չկայացած")
 tb.job_auction_results(cona, tb.Armeps(FakeSession()), cfg)
+assert len(private) == 1                                          # 906 проверялся только что — следующая проверка через 2 часа
+LATER = dt.datetime.now() + dt.timedelta(hours=tb.AUCTION_RECHECK_HOURS, minutes=1)
+tb.job_auction_results(cona, tb.Armeps(FakeSession()), cfg, now=LATER)
 assert len(private) == 2 and private[1].startswith("📭 <b>ԷԼԵԿՏՐՈՆԱՅԻՆ ԱՃՈՒՐԴԸ ՉԻ ԿԱՅԱՑԵԼ</b>"), private
 assert "• 1. գրասենյակային սեղան (500 000 դրամ) — հայտ չկա" in private[1]
-tb.job_auction_results(cona, tb.Armeps(FakeSession()), cfg)
+tb.job_auction_results(cona, tb.Armeps(FakeSession()), cfg, now=LATER + dt.timedelta(hours=3))
 assert len(private) == 2                                          # повторно не отправляется
+
+# площадка аукционов не отвечает: после первой неудачи остальные аукционы в этом запуске не трогаем
+class DownAuctions(FakeSession):
+    calls = 0
+    def get(self, url, params=None, timeout=None, **kw):
+        if "eauction.armeps.am" in url:
+            DownAuctions.calls += 1
+            raise tb.requests.ConnectionError("down")
+        return super().get(url, params=params, timeout=timeout)
+cond = tb.db_connect(tempfile.mktemp(suffix=".db"))
+for i in range(5):
+    tb.remember_auction(cond, 9500 + i, {"code": "x", "authority": GY, "title": "t", "deadline": PAST.replace(" ", "T")}, 1000, posted=1)
+apid = tb.Armeps(DownAuctions())
+apid._request = lambda fn, url, **kw: fn(url)            # без пауз между повторами
+tb.job_auction_results(cond, apid, cfg)
+assert DownAuctions.calls == 1 and apid.eauction_down, DownAuctions.calls
+tb.job_auction_history_backfill(cond, apid, cfg)
+assert DownAuctions.calls == 1                                    # и история аукционов тоже не стучится
 
 # 12.12.2026: история аукционов и пометка 🔁 у повторно объявленных аукционов
 assert cona.execute("SELECT n_bidders, state FROM auction_history WHERE tid=901").fetchone() == (1, "AUCTION_HELD")
