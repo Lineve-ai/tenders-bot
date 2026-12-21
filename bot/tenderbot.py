@@ -2117,7 +2117,12 @@ def cmd_test(api, cfg):
             return "открытых аукционов нет"
         checked, good, reasons = 0, 0, {}
         for r in sorted(rows, key=lambda r: r["deadline"], reverse=True)[:40]:   # самые свежие
-            a, info, min_price, ok = check_auction(api, cfg, r)
+            try:
+                a, info, min_price, ok = check_auction(api, cfg, r)
+            except Exception:
+                if api.eauction_down:
+                    break                    # площадка аукционов перестала отвечать — хватит
+                raise
             checked += 1
             if ok:
                 good += 1
