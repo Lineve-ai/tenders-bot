@@ -226,7 +226,8 @@ c, info, mp, ok = tb.check_cft(tb.Armeps(FakeSession()), plain, 105)     # ус�
 assert ok is False, c
 # дальше в тестах особое правило для станции включено явно (оно остаётся как настройка)
 cfg = tb.load_settings({"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_CHANNEL": "tenders_am", "MAX_LOT_PRICE": "",
-                        "ALWAYS_SHOW": "ատոմային էլեկտրակայան|ՀԱԷԿ", "PRIVATE_CHANNEL": "-1009999"})
+                        "ALWAYS_SHOW": "ատոմային էլեկտրակայան|ՀԱԷԿ", "PRIVATE_CHANNEL": "-1009999",
+                        "PRO_RESULTS": "да"})
 assert cfg["PRIVATE_CHAT"] == "-1009999"
 assert cfg["MAX_LOT_PRICE"] == 6000000 and cfg["EXCLUDE_CPV"] == ["09", "33"] and cfg["CHAT_ID"] == "@tenders_am"
 
@@ -756,6 +757,14 @@ assert len(sent) == 1 and sent[0].startswith("🔨"), sent                  # в
 rp = [x for x in private if x.startswith("🔁")]
 assert len(rp) == 1 and rp[0].startswith("🔁 <b>ԿՐԿՆԱԿԻ ՀԱՅՏԱՐԱՐՎԱԾ ԱՃՈՒՐԴ · ԱՊՐԱՆՔՆԵՐ</b>"), private
 assert "Այս գնման նախորդ փորձերը՝" in rp[0] and "հայտեր՝ 0, աճուրդը չի կայացել" in rp[0], rp[0]
+
+# 28.12.2026: по умолчанию (PRO_RESULTS не задан) итоги 0–1 в PRO не отправляются — только повторы
+assert tb.load_settings({})["PRO_RESULTS"] is False and tb.load_settings({"PRO_RESULTS": "да"})["PRO_RESULTS"] is True
+cfg_off = dict(cfg, PRO_RESULTS=False)
+private.clear()
+conoff = tb.db_connect(tempfile.mktemp(suffix=".db"))
+tb.job_results(conoff, tb.Armeps(InvBid()), cfg_off)
+assert private == [] and conoff.execute("SELECT COUNT(*) FROM results WHERE reported=1").fetchone()[0] >= 2, private
 # старые аукционы (разобранные до 12.12) дописываются в историю
 cona.execute("DELETE FROM auction_history WHERE tid=906")
 tb.job_auction_history_backfill(cona, tb.Armeps(FakeSession()), cfg)

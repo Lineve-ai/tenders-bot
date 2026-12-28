@@ -90,6 +90,9 @@ def load_settings(env=None):
         "HISTORY_DAYS": get("HISTORY_DAYS", "90"),
         "ALWAYS_SHOW": get("ALWAYS_SHOW", DEFAULT_ALWAYS_SHOW),
         "EXCLUDE_AUTHORITY": get("EXCLUDE_AUTHORITY", DEFAULT_EXCLUDE_AUTHORITY),
+        # Итоги с 0–1 заявкой (закупки и аукционы) в «Տենդեր PRO». С 28.12.2026 по решению хозяйки — выключено:
+        # в PRO идут только повторно объявленные закупки и аукционы. Включить: PRO_RESULTS=да.
+        "PRO_RESULTS": get("PRO_RESULTS", "no"),
     }
     cfg["PRIVATE_CHAT"] = private_chat(env)
     cfg["OWNER_CHAT"] = owner_chat(env)
@@ -98,6 +101,7 @@ def load_settings(env=None):
     cfg["MAX_LOT_PRICE"] = int(re.sub(r"\D", "", cfg["MAX_LOT_PRICE"]) or 6000000)
     cfg["EXCLUDE_CPV"] = [c.strip() for c in cfg["EXCLUDE_CPV"].split(",") if c.strip()]
     cfg["POST_IF_NO_PRICE"] = cfg["POST_IF_NO_PRICE"].lower() in ("yes", "да", "1", "true")
+    cfg["PRO_RESULTS"] = cfg["PRO_RESULTS"].lower() in ("yes", "да", "1", "true")
     cfg["HISTORY_DAYS"] = int(cfg["HISTORY_DAYS"])
     try:
         cfg["ALWAYS_SHOW"] = re.compile(cfg["ALWAYS_SHOW"], re.I) if cfg["ALWAYS_SHOW"] not in ("-", "no", "нет") else None
@@ -1140,7 +1144,7 @@ def job_results(con, api, cfg):
                     (not cheapest and PRICE_REQUIRED_AUTHORITY.search(f"{r['authority_raw']} {r['code']}")):
                 con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
                 continue
-        if not cfg["PRIVATE_CHAT"]:     # итоги с 0–1 заявкой идут только в закрытый канал
+        if not cfg["PRIVATE_CHAT"] or not cfg["PRO_RESULTS"]:   # итоги 0–1 — только в PRO, и только если включены
             con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
             continue
         stats = authority_stats(con, r["authority_raw"], r["rid"], goods_only=not special and bool(r["goods"]))
@@ -1564,7 +1568,7 @@ def job_auction_results(con, api, cfg, now=None):
             l["valid"] = [b["name"] for b in bids if b["lot"] == l["n"] and not b["rejected"]]
             l["rejected"] = sum(1 for b in bids if b["lot"] == l["n"] and b["rejected"])
         few = [l for l in lots if len(l["valid"]) <= 1]
-        if few:
+        if few and cfg["PRO_RESULTS"]:          # история аукциона записана выше в любом случае
             a = {"tid": tid, "code": code, "authority": authority, "title": title, "deadline": deadline,
                  "auction_at": d.get("auction_at") or auction_at}
             stats = authority_stats(con, authority, goods_only=ptype_key(ptype) == "goods")
