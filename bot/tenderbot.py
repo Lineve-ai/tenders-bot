@@ -801,6 +801,54 @@ def previous_attempts(con, authority, title_hy, rid, tid=None):
     return sorted(rows, key=lambda r: r[0] or "")
 
 
+# 31.12.2026: архив несостоявшихся аукционов с июня 2025 (bot/auction_archive.tsv: tid, срок, код, название).
+# В нём только те, после которых такая же закупка так и не состоялась (на 30.12.2026). Память бота об аукционах
+# начинается с 24.11.2026, архив даёт пометку 🔁 и по более старым срывам.
+ARCHIVE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auction_archive.tsv")
+CODE_PREFIX = re.compile(r"^(.*?)[-\s]*(?:ԷԱՃ|ԷԱ|ԳՀ|ՀԲՄ|ԲՄ|ՀՄԱ|ՄԱ)[-\s]*(?:ԱՊ|Ծ|ԱՇ|ԽԾ)ՁԲ")
+_archive = {}
+
+
+def code_prefix(code):
+    """Часть кода до вида процедуры — она обозначает заказчика. Если кода такого вида нет — пусто."""
+    m = CODE_PREFIX.match(norm_text(code).upper())
+    return m.group(1).strip(" -") if m else ""
+
+
+def load_archive(path=None):
+    path = path or ARCHIVE_PATH
+    if path not in _archive:
+        data = {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) == 4:
+                        tid, deadline, code, title = parts
+                        data.setdefault((code_prefix(code), norm_title(title)), []).append((int(tid), deadline))
+        except FileNotFoundError:
+            log("  архив аукционов не найден:", path)
+        _archive[path] = data
+    return _archive[path]
+
+
+def repeat_attempts(con, authority, title, code, rid, tid=None):
+    """Сорванные прошлые попытки: из памяти бота и из архива аукционов."""
+    prev = previous_attempts(con, authority, title, rid, tid=tid)
+    if len(prev) >= 4:          # шаблонное название, см. failed_attempts
+        return []
+    own = failed_attempts(prev)
+    key = (code_prefix(code), norm_title(title))
+    if not all(key):
+        return own
+    known = {r[0] for r in con.execute("SELECT tid FROM auction_history WHERE state<>'UNKNOWN'")}
+    # если по памяти бота такая закупка потом состоялась, более старые срывы уже не в счёт
+    done = max((d or "" for d, n, st in prev if st in ("COMPLETED", "AUCTION_HELD")), default="")
+    old = [(d, None, "AUCTION_FAILED") for t, d in load_archive().get(key, [])
+           if t != tid and t not in known and d > done]
+    return sorted(own + old, key=lambda p: p[0] or "")
+
+
 STATE_HY = {"COMPLETED": "պայմանագիրը կնքված է", "CANCELLED": "չեղարկված", "EVALUATION": "գնահատման փուլում",
             "AUCTION_FAILED": "աճուրդը չի կայացել", "AUCTION_PARTIAL": "աճուրդ, որոշ չափաբաժիններում հայտ չկար",
             "AUCTION_HELD": "աճուրդը կայացել է", "AUCTION_CANCELLED": "աճուրդը չեղարկված է"}
@@ -1148,7 +1196,7 @@ def job_results(con, api, cfg):
             con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
             continue
         stats = authority_stats(con, r["authority_raw"], r["rid"], goods_only=not special and bool(r["goods"]))
-        prev = failed_attempts(previous_attempts(con, r["authority_raw"], r["title"], r["rid"]))
+        prev = repeat_attempts(con, r["authority_raw"], r["title"], r["code"], r["rid"])
         msg_id = send_telegram(cfg, format_result_post(r, title, stats, prev, cheapest, special), chat=cfg["PRIVATE_CHAT"])
         con.execute("UPDATE results SET reported=1 WHERE rid=?", (r["rid"],))
         con.commit()
@@ -1236,7 +1284,7 @@ def job_new(con, api, cfg, limit=MAX_POSTS_PER_RUN, first_run=False):
         if ok:
             special = c.get("special", False)
             stats = authority_stats(con, c["authority"], goods_only=not special and ptype_key(c["ptype"]) == "goods")
-            prev = failed_attempts(previous_attempts(con, c["authority"], c["title_hy"], rid))
+            prev = repeat_attempts(con, c["authority"], c["title_hy"], c["code"], rid)
             # в открытом канале — обычный пост; пометка 🔁 и прошлые попытки — только в закрытом
             post_id = send_telegram(cfg, format_new_post(c, info, cfg, stats, [], special))
             if prev and cfg["PRIVATE_CHAT"]:
@@ -1462,7 +1510,7 @@ def job_auctions(con, api, cfg, limit=AUCTION_POSTS_PER_RUN, now=None):
             stats = authority_stats(con, a["authority"], goods_only=ptype_key(a["ptype"]) == "goods")
             post_id = send_telegram(cfg, format_auction_post(a, info, cfg, stats))
             # повторное объявление (раньше сорвалось как аукцион или обычная закупка) — пометка 🔁 только в закрытом
-            prev = failed_attempts(previous_attempts(con, a["authority"], a["title"], -1, tid=r["tid"]))
+            prev = repeat_attempts(con, a["authority"], a["title"], a["code"], -1, tid=r["tid"])
             if prev and cfg["PRIVATE_CHAT"]:
                 send_telegram(cfg, format_auction_post(a, info, cfg, stats, prev), chat=cfg["PRIVATE_CHAT"])
             to = cfg.get("OWNER_CHAT") or cfg["PRIVATE_CHAT"]

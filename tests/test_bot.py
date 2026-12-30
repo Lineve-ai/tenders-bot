@@ -770,6 +770,27 @@ cona.execute("DELETE FROM auction_history WHERE tid=906")
 tb.job_auction_history_backfill(cona, tb.Armeps(FakeSession()), cfg)
 assert cona.execute("SELECT state FROM auction_history WHERE tid=906").fetchone() == ("AUCTION_FAILED",)
 
+# 31.12.2026: архив старых несостоявшихся аукционов даёт пометку 🔁, когда в памяти бота истории ещё нет
+assert tb.code_prefix("ՀՀՇՄԳՀՀԿՀ-ԷԱ-ԱՊՁԲ-117/26") == "ՀՀՇՄԳՀՀԿՀ" and tb.code_prefix("ՊԵԿ-ԷԱՃԱՊՁԲ-27/04") == "ՊԵԿ"
+assert tb.code_prefix("ՀՀ-ԱՆ-ԳՀԱՊՁԲ-27/1") == "ՀՀ-ԱՆ" and tb.code_prefix("ԷԱՃԱՊՁԲ-2027/1") == ""
+assert len(tb.load_archive()) > 500                                      # настоящий архив читается
+arch = tempfile.mktemp(suffix=".tsv")
+open(arch, "w", encoding="utf-8").write(
+    "11\t2025-07-01T10:00:00\tՊԵԿ-ԷԱՃԱՊՁԲ-25/1\tՍեղանների ձեռքբերում 25/1\n"
+    "12\t2026-03-01T10:00:00\tՊԵԿ-ԷԱՃԱՊՁԲ-26/2\tՍեղանների ձեռքբերում 26/2\n")
+real_path, tb.ARCHIVE_PATH = tb.ARCHIVE_PATH, arch
+conar = tb.db_connect(tempfile.mktemp(suffix=".db"))
+args = (conar, "ՊԵԿ", "Սեղանների ձեռքբերում 27/3", "ՊԵԿ-ԷԱՃԱՊՁԲ-27/3", -1)
+got = tb.repeat_attempts(*args, tid=99)
+assert [p[0][:10] for p in got] == ["2025-07-01", "2026-03-01"], got
+assert "• " in "\n".join(tb.history_lines(None, got)) and "հայտեր" not in "\n".join(tb.history_lines(None, got))
+assert tb.repeat_attempts(conar, "ՊԵԿ", "Սեղանների ձեռքբերում", "ՄԻՊԱ-ԷԱՃԱՊՁԲ-27/3", -1) == []   # другой заказчик
+assert len(tb.repeat_attempts(*args, tid=12)) == 1                       # сам себя повтором не считает
+conar.execute("INSERT INTO auction_history VALUES(50,?,?,?,?,?)",
+              (tb.norm_authority("ՊԵԿ"), tb.norm_title("Սեղանների ձեռքբերում"), "2026-05-01T10:00:00", 3, "AUCTION_HELD"))
+assert tb.repeat_attempts(*args, tid=99) == []                            # потом состоялся — старое не в счёт
+tb.ARCHIVE_PATH = real_path
+
 # аукционы в пятничной подборке
 conw = tb.db_connect(tempfile.mktemp(suffix=".db"))
 for i in range(3):

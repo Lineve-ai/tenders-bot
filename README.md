@@ -40,6 +40,7 @@ Actions → «Тендеры → Telegram» → три точки справа �
 ## Что где лежит
 
 - `bot/tenderbot.py` — программа бота;
+- `bot/auction_archive.tsv` — несостоявшиеся аукционы с июня 2025 (для пометки 🔁);
 - `.github/workflows/bot.yml` — расписание и запуск на GitHub;
 - `tests/test_bot.py` — проверка на образцах страниц (`python tests/test_bot.py`);
 - `data/` — память бота во время работы (хранится в кеше GitHub, в репозиторий не попадает).
